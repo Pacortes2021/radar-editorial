@@ -1,0 +1,292 @@
+import type {
+  MediaType,
+  MergedCandidate,
+  RawCollectedItem,
+  SectionId,
+  SourceBadge,
+  UserProfile,
+} from '../shared/types.js';
+
+const TRACKING_PARAMS = [
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_term',
+  'utm_content',
+  'ref',
+  'source',
+  'fbclid',
+  'gclid',
+  'mc_cid',
+  'mc_eid',
+  'oc',
+];
+
+const CHILEAN_OUTLETS = new Set([
+  'el pais chile',
+  'cooperativa',
+  'ciper chile',
+  'ex-ante',
+  'the clinic',
+  'diario financiero',
+  'chocale',
+  'fayerwayer',
+  'redgol',
+  'as chile',
+  'bolsa de santiago / ipsa',
+]);
+
+const CHILE_LATAM_TERMS = [
+  'chile',
+  'santiago',
+  'valparaiso',
+  'concepcion',
+  'banco central',
+  'cobre',
+  'peso chileno',
+  'ipsa',
+  'america latina',
+  'latinoamerica',
+  'latam',
+  'roja',
+  'colo colo',
+  'universidad de chile',
+  'universidad catolica',
+];
+
+const EARNINGS_TERMS = [
+  'earnings',
+  'ganancias',
+  'resultados trimestrales',
+  'eps',
+  'guidance',
+  'ingresos',
+  'balance',
+  'dividendos',
+  'ipsa',
+  'bolsa de santiago',
+  'wall street',
+  'nasdaq',
+  's&p 500',
+];
+
+const SPAIN_HYPERLOCAL_TERMS = [
+  'dgt',
+  'renfe',
+  'ayuntamiento de',
+  'comunidad de madrid',
+  'generalitat',
+  'guardia civil',
+  'boletin oficial del estado',
+  'comunidad valenciana',
+  'seguridad social espana',
+  'alcaldia de madrid',
+  'junta de andalucia',
+];
+
+function normalizeText(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+export function canonicalizeUrl(inputUrl: string): string {
+  try {
+    const url = new URL(inputUrl.trim());
+    url.hash = '';
+    for (const key of TRACKING_PARAMS) {
+      url.searchParams.delete(key);
+    }
+    url.hostname = url.hostname.toLowerCase().replace(/^www\./, '');
+    let pathname = url.pathname.replace(/\/+$/, '');
+    if (!pathname) pathname = '/';
+    const search = url.searchParams.toString();
+    return `${url.protocol}//${url.hostname}${pathname === '/' && !search ? '' : pathname}${search ? `?${search}` : ''}`;
+  } catch {
+    return inputUrl.trim().toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+const STOP_WORDS = new Set([
+  'el', 'la', 'los', 'las', 'un', 'una', 'unos', 'unas', 'de', 'del', 'al', 'en', 'con', 'por', 'para',
+  'que', 'como', 'sobre', 'entre', 'desde', 'hasta', 'esta', 'este', 'estos', 'estas', 'ese', 'esa',
+  'sin', 'mas', 'pero', 'sus', 'su', 'son', 'fue', 'ser', 'hay', 'todo', 'todos', 'puede',
+  'the', 'a', 'an', 'and', 'or', 'for', 'of', 'to', 'in', 'on', 'with',
+]);
+
+export function tokenizeTitle(title: string): Set<string> {
+  const clean = normalizeText(title).replace(/[^a-z0-9]+/g, ' ').trim();
+  return new Set(clean.split(/\s+/).filter((token) => token.length >= 3 && !STOP_WORDS.has(token)));
+}
+
+export function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const token of a) {
+    if (b.has(token)) intersection += 1;
+  }
+  const union = a.size + b.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
+function recencyBonus(publishedAt?: string, nowMs = Date.now()): number {
+  if (!publishedAt) return 0.9;
+  const pubMs = Date.parse(publishedAt);
+  if (!Number.isFinite(pubMs)) return 0.9;
+  const hoursAgo = Math.max(0, (nowMs - pubMs) / 3_600_000);
+  if (hoursAgo <= 6) return 2.4;
+  if (hoursAgo <= 18) return 1.9;
+  if (hoursAgo <= 36) return 1.3;
+  if (hoursAgo <= 72) return 0.7;
+  return 0.1;
+}
+
+function mergeSnippet(existing: string, incoming: string): string {
+  const a = existing.trim();
+  const b = incoming.trim();
+  if (!a) return b;
+  if (!b) return a;
+  return b.length > a.length && b.length <= 420 ? b : a;
+}
+
+export function deduplicateAndScore(
+  rawItems: RawCollectedItem[],
+  profile: UserProfile,
+  nowMs = Date.now(),
+): MergedCandidate[] {
+  const groups: Array<{
+    canonicalUrl: string;
+    url: string;
+    title: string;
+    tokens: Set<string>;
+    rawSnippet: string;
+    imageUrl: string | null;
+    section: SectionId;
+    sources: SourceBadge[];
+    mediaType: MediaType;
+    videoId: string | null;
+    publishedAt?: string;
+  }> = [];
+
+  for (const item of rawItems) {
+    if (!item.url || !item.title) continue;
+    const canonicalUrl = canonicalizeUrl(item.url);
+    const tokens = tokenizeTitle(item.title);
+
+    let match = groups.find((g) => g.canonicalUrl === canonicalUrl);
+    if (!match && tokens.size >= 4 && item.mediaType === 'article') {
+      match = groups.find((g) => g.mediaType === 'article' && jaccardSimilarity(g.tokens, tokens) >= 0.65);
+    }
+
+    if (match) {
+      const hasOutlet = match.sources.some(
+        (s) => s.label.toLowerCase() === item.source.label.toLowerCase(),
+      );
+      if (!hasOutlet) {
+        match.sources.push(item.source);
+      }
+      match.rawSnippet = mergeSnippet(match.rawSnippet, item.snippet);
+      if (!match.imageUrl && item.imageUrl) match.imageUrl = item.imageUrl;
+      if (item.publishedAt && (!match.publishedAt || item.publishedAt > match.publishedAt)) {
+        match.publishedAt = item.publishedAt;
+      }
+    } else {
+      groups.push({
+        canonicalUrl,
+        url: item.url,
+        title: item.title.trim(),
+        tokens,
+        rawSnippet: item.snippet.trim().slice(0, 420),
+        imageUrl: item.imageUrl,
+        section: item.section,
+        sources: [item.source],
+        mediaType: item.mediaType,
+        videoId: item.videoId,
+        publishedAt: item.publishedAt,
+      });
+    }
+  }
+
+  const watchedTerms = (profile.watchlist ?? []).flatMap((w) => {
+    const cleanLabel = normalizeText(w.label);
+    const cleanSym = normalizeText(w.symbol.replace(/\.SN$/, '').replace(/[\^=]/g, ''));
+    return [cleanLabel, cleanSym].filter((t) => t.length >= 3);
+  });
+
+  const scored = groups.map((g): MergedCandidate => {
+    const haystack = normalizeText(`${g.title} ${g.rawSnippet}`);
+    const matchedInterests: string[] = [];
+    const matchedMuted: string[] = [];
+
+    let interestBoost = 0;
+    for (const rule of profile.interests) {
+      const kw = normalizeText(rule.keyword.trim());
+      if (!kw) continue;
+      if (haystack.includes(kw)) {
+        matchedInterests.push(rule.keyword);
+        interestBoost += Math.max(0, rule.weight) * 0.55;
+      }
+    }
+    interestBoost = Math.min(2.6, interestBoost);
+
+    let mutedPenalty = 0;
+    for (const word of profile.mutedKeywords) {
+      const kw = normalizeText(word.trim());
+      if (!kw) continue;
+      if (haystack.includes(kw)) {
+        matchedMuted.push(word);
+        mutedPenalty += 3.0;
+      }
+    }
+
+    const fromChileOutlet = g.sources.some((s) => CHILEAN_OUTLETS.has(normalizeText(s.label)));
+    const mentionsChileLatam = CHILE_LATAM_TERMS.some((term) => haystack.includes(term));
+    const chileBonus = fromChileOutlet || mentionsChileLatam ? 0.8 : 0;
+
+    let earningsBonus = 0;
+    if (g.section === 'bolsa') {
+      const hasEarningsTerm = EARNINGS_TERMS.some((term) => haystack.includes(term));
+      const mentionsWatched = watchedTerms.some((term) => haystack.includes(term));
+      if (hasEarningsTerm || mentionsWatched) {
+        earningsBonus = 0.7;
+      }
+    }
+
+    const spainLocalPenalty =
+      !mentionsChileLatam && SPAIN_HYPERLOCAL_TERMS.some((term) => haystack.includes(term)) ? 1.2 : 0;
+
+    const sectionWeight = profile.sections[g.section]?.weight ?? 1.0;
+    const crossOutletBonus = g.sources.length > 1 ? Math.min(2.4, (g.sources.length - 1) * 1.1) : 0;
+    const topicBonus = g.sources.some((s) => s.isTopic) ? 0.5 : 0;
+    const fresh = recencyBonus(g.publishedAt, nowMs);
+    const hasImageBonus = g.imageUrl ? 0.25 : 0;
+
+    const raw =
+      (3.4 + fresh + crossOutletBonus + topicBonus + hasImageBonus + chileBonus + earningsBonus) *
+        (0.75 + sectionWeight * 0.22) +
+      interestBoost -
+      mutedPenalty -
+      spainLocalPenalty;
+
+    const ruleScore = Math.max(0, Math.min(10, Math.round(raw * 10) / 10));
+
+    return {
+      canonicalUrl: g.canonicalUrl,
+      url: g.url,
+      title: g.title,
+      rawSnippet: g.rawSnippet,
+      imageUrl: g.imageUrl,
+      section: g.section,
+      sources: g.sources,
+      mediaType: g.mediaType,
+      videoId: g.videoId,
+      publishedAt: g.publishedAt,
+      ruleScore,
+      matchedInterests,
+      matchedMuted,
+    };
+  });
+
+  return scored.sort((a, b) => b.ruleScore - a.ruleScore);
+}
