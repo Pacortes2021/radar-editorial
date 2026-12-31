@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
-import { Check, Play, Plus, Radio, Trash2, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import type { ChangeEvent } from 'react';
+import { Check, Download, Loader2, Play, Plus, Radio, Trash2, Upload, X } from 'lucide-react';
 import type { SectionId, UserProfile } from '../../../shared/types';
 import { SECTION_LIST, SECTION_META } from '../lib/sections';
 
@@ -8,9 +9,16 @@ interface CustomizeViewProps {
   onSave: (next: UserProfile) => Promise<void>;
   onAddTopic: (topic: string, section: SectionId) => Promise<void>;
   onAddYoutube: (channel: string, section: SectionId) => Promise<void>;
+  onImportOpml: (xml: string) => Promise<void>;
 }
 
-export function CustomizeView({ profile, onSave, onAddTopic, onAddYoutube }: CustomizeViewProps) {
+export function CustomizeView({
+  profile,
+  onSave,
+  onAddTopic,
+  onAddYoutube,
+  onImportOpml,
+}: CustomizeViewProps) {
   const [draft, setDraft] = useState<UserProfile>(() => structuredClone(profile));
   const [topicText, setTopicText] = useState('');
   const [topicSection, setTopicSection] = useState<SectionId>('actualidad');
@@ -27,6 +35,23 @@ export function CustomizeView({ profile, onSave, onAddTopic, onAddYoutube }: Cus
   const [feedSection, setFeedSection] = useState<SectionId>('actualidad');
   const [saving, setSaving] = useState(false);
   const [savedFlag, setSavedFlag] = useState(false);
+  const [importingOpml, setImportingOpml] = useState(false);
+  const opmlInputRef = useRef<HTMLInputElement>(null);
+
+  const handleOpmlFileChange = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportingOpml(true);
+    try {
+      const xml = await file.text();
+      await onImportOpml(xml);
+    } catch {
+      // Toast is shown by parent
+    } finally {
+      setImportingOpml(false);
+    }
+  };
 
   useEffect(() => {
     setDraft(structuredClone(profile));
@@ -220,7 +245,7 @@ export function CustomizeView({ profile, onSave, onAddTopic, onAddYoutube }: Cus
 
       {/* Sections */}
       <section className="rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-        <h3 className="text-sm font-bold text-[var(--ink)]">Las 5 secciones de tu diario</h3>
+        <h3 className="text-sm font-bold text-[var(--ink)]">Las 6 secciones de tu diario</h3>
         <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {SECTION_LIST.map((secId) => {
             const cfg = draft.sections[secId];
@@ -471,6 +496,48 @@ export function CustomizeView({ profile, onSave, onAddTopic, onAddYoutube }: Cus
               </div>
             );
           })}
+        </div>
+      </section>
+
+      {/* OPML Backup & Import */}
+      <section className="flex flex-col gap-4 rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="space-y-1">
+          <h3 className="text-sm font-bold text-[var(--ink)]">Respaldar o importar fuentes (OPML)</h3>
+          <p className="max-w-xl text-xs leading-relaxed text-[var(--ink-soft)]">
+            Guarda una copia de todos tus medios y canales, o trae una lista que ya tengas en otro lector
+            (como Feedly, NetNewsWire o Inoreader) sin configurarla de nuevo.
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <a
+            href="/api/profile/opml"
+            download="radar-editorial-fuentes.opml"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Descargar respaldo</span>
+          </a>
+          <input
+            ref={opmlInputRef}
+            type="file"
+            accept=".opml,.xml,text/xml"
+            onChange={(e) => void handleOpmlFileChange(e)}
+            className="hidden"
+            aria-label="Seleccionar archivo OPML o XML para importar"
+          />
+          <button
+            type="button"
+            onClick={() => opmlInputRef.current?.click()}
+            disabled={importingOpml}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--ink)] px-3.5 py-2 text-xs font-semibold text-[var(--paper)] transition hover:opacity-90 disabled:opacity-60"
+          >
+            {importingOpml ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+            <span>{importingOpml ? 'Importando...' : 'Importar archivo OPML'}</span>
+          </button>
         </div>
       </section>
     </div>

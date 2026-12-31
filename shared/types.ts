@@ -14,6 +14,16 @@ export interface WatchlistEntry {
   group: MarketSymbolGroup;
 }
 
+export type ExchangeState = 'open' | 'pre' | 'post' | 'closed';
+
+export interface ExchangeStatus {
+  id: 'ny' | 'santiago';
+  name: string;
+  state: ExchangeState;
+  label: string;
+  localHours: string;
+}
+
 export interface MarketQuote {
   symbol: string;
   label: string;
@@ -26,6 +36,12 @@ export interface MarketQuote {
   sparkline: number[];
   marketTime: string | null;
   ok: boolean;
+  dayHigh?: number | null;
+  dayLow?: number | null;
+  fiftyTwoWeekHigh?: number | null;
+  fiftyTwoWeekLow?: number | null;
+  volume?: number | null;
+  marketState?: ExchangeState;
 }
 
 export interface TickerHeadline {
@@ -80,6 +96,7 @@ export interface SourceBadge {
   section: SectionId;
   isTopic?: boolean;
   isYoutube?: boolean;
+  articleTitle?: string;
 }
 
 export interface RawCollectedItem {
@@ -225,4 +242,15 @@ export interface CuratedEditionInput {
   summary_intro: string;
   briefing_bullets?: BriefingBullet[];
   items: CuratedItemInput[];
+}
+
+export interface GlobalSearchItem extends RadarItem {
+  editionTitle: string;
+  editionDateKey: string;
+}
+
+export interface GlobalSearchResponse {
+  query: string;
+  items: GlobalSearchItem[];
+  saved: SavedArticle[];
 }

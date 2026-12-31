@@ -1,3 +1,4 @@
+import dns from 'node:dns/promises';
 import net from 'node:net';
 import * as cheerio from 'cheerio';
 import { Readability } from '@mozilla/readability';
@@ -10,6 +11,55 @@ const ALLOWED_TAGS = new Set([
   'a', 'figure', 'img', 'figcaption', 'hr',
 ]);
 
+export function isPrivateIpAddress(ip: string): boolean {
+  const cleaned = ip.trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
+  if (!cleaned) return true;
+
+  const ipType = net.isIP(cleaned);
+  if (ipType === 4) {
+    const parts = cleaned.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return true;
+    if (parts[0] === 0 || parts[0] === 10 || parts[0] === 127) return true;
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
+    if (parts[0] === 192 && parts[1] === 168) return true;
+    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return true;
+    return false;
+  }
+
+  if (ipType === 6) {
+    if (cleaned === '::' || cleaned === '::1' || /^(?:0+:){7}0*1?$/.test(cleaned)) return true;
+
+    const mappedPrefix = cleaned.startsWith('::ffff:')
+      ? '::ffff:'
+      : cleaned.startsWith('0:0:0:0:0:ffff:')
+        ? '0:0:0:0:0:ffff:'
+        : null;
+    if (mappedPrefix) {
+      const rest = cleaned.slice(mappedPrefix.length);
+      if (net.isIP(rest) === 4) return isPrivateIpAddress(rest);
+      const hexMatch = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+      if (hexMatch) {
+        const hi = parseInt(hexMatch[1], 16);
+        const lo = parseInt(hexMatch[2], 16);
+        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        return isPrivateIpAddress(ipv4);
+      }
+    }
+
+    const firstHextet = cleaned.split(':')[0] || '0';
+    const firstVal = parseInt(firstHextet, 16);
+    if (Number.isFinite(firstVal)) {
+      // Link-local fe80::/10 and Unique Local Address fc00::/7
+      if ((firstVal & 0xffc0) === 0xfe80) return true;
+      if ((firstVal & 0xfe00) === 0xfc00) return true;
+    }
+    return false;
+  }
+
+  return false;
+}
+
 export function isSafePublicUrl(rawUrl: string): boolean {
   let parsed: URL;
   try {
@@ -19,25 +69,31 @@ export function isSafePublicUrl(rawUrl: string): boolean {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
 
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0].replace(/\.$/, '');
   if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
     return false;
   }
 
-  const ipType = net.isIP(host);
-  if (ipType === 4) {
-    const parts = host.split('.').map(Number);
-    if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return false;
-    if (parts[0] === 169 && parts[1] === 254) return false;
-    if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return false;
-    if (parts[0] === 192 && parts[1] === 168) return false;
-    if (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127) return false;
-  } else if (ipType === 6) {
-    if (host === '::1' || host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) {
-      return false;
-    }
+  if (net.isIP(host) !== 0) {
+    return !isPrivateIpAddress(host);
   }
   return true;
+}
+
+export async function isSafePublicHost(rawUrl: string): Promise<boolean> {
+  if (!isSafePublicUrl(rawUrl)) return false;
+  const parsed = new URL(rawUrl);
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').split('%')[0].replace(/\.$/, '');
+  if (net.isIP(host) !== 0) {
+    return !isPrivateIpAddress(host);
+  }
+  try {
+    const addresses = await dns.lookup(host, { all: true, verbatim: true });
+    if (addresses.length === 0) return false;
+    return addresses.every((addr) => !isPrivateIpAddress(addr.address));
+  } catch {
+    return false;
+  }
 }
 
 function toAbsoluteUrl(maybeRelative: string | undefined, baseUrl: string): string | null {
@@ -114,56 +170,80 @@ export function sanitizeArticleHtml(rawHtml: string, baseUrl: string): { html: s
 const BLOCKED_MESSAGE =
   'Este medio limita la lectura completa fuera de su web (suscripción o protección). Puedes leer el resumen de arriba o abrir la nota original.';
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 4;
+
 export async function fetchCleanArticle(targetUrl: string): Promise<CleanArticle> {
   const canonicalUrl = canonicalizeUrl(targetUrl);
   const now = new Date().toISOString();
 
-  if (!isSafePublicUrl(targetUrl)) {
-    return {
-      canonicalUrl,
-      title: '',
-      byline: null,
-      siteName: null,
-      imageUrl: null,
-      contentHtml: '',
-      wordCount: 0,
-      readingMinutes: 1,
-      blocked: true,
-      blockedReason: 'La dirección de esta noticia no es accesible desde el lector limpio.',
-      fetchedAt: now,
-    };
+  const blockedResponse = (reason: string): CleanArticle => ({
+    canonicalUrl,
+    title: '',
+    byline: null,
+    siteName: null,
+    imageUrl: null,
+    contentHtml: '',
+    wordCount: 0,
+    readingMinutes: 1,
+    blocked: true,
+    blockedReason: reason,
+    fetchedAt: now,
+  });
+
+  if (!isSafePublicUrl(targetUrl) || !(await isSafePublicHost(targetUrl))) {
+    return blockedResponse('La dirección de esta noticia no es accesible desde el lector limpio.');
   }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
   try {
-    const res = await fetch(targetUrl, {
-      signal: controller.signal,
-      redirect: 'follow',
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
-        Accept: 'text/html,application/xhtml+xml',
-        'Accept-Language': 'es-CL,es;q=0.9,en;q=0.7',
-      },
-    });
+    const headers = {
+      'User-Agent':
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
+      Accept: 'text/html,application/xhtml+xml',
+      'Accept-Language': 'es-CL,es;q=0.9,en;q=0.7',
+    };
 
-    if (!res.ok) {
-      return {
-        canonicalUrl,
-        title: '',
-        byline: null,
-        siteName: null,
-        imageUrl: null,
-        contentHtml: '',
-        wordCount: 0,
-        readingMinutes: 1,
-        blocked: true,
-        blockedReason: BLOCKED_MESSAGE,
-        fetchedAt: now,
-      };
+    let currentUrl = targetUrl;
+    let res: Response | null = null;
+    for (let redirects = 0; redirects <= MAX_REDIRECTS; redirects += 1) {
+      res = await fetch(currentUrl, {
+        signal: controller.signal,
+        redirect: 'manual',
+        headers,
+      });
+
+      if (REDIRECT_STATUSES.has(res.status)) {
+        const location = res.headers.get('location');
+        res.body?.cancel().catch(() => {});
+        if (!location || redirects === MAX_REDIRECTS) {
+          return blockedResponse(
+            location
+              ? 'Esta noticia realiza demasiadas redirecciones para abrirse en el lector limpio.'
+              : BLOCKED_MESSAGE,
+          );
+        }
+        let nextUrl: string;
+        try {
+          nextUrl = new URL(location, currentUrl).toString();
+        } catch {
+          return blockedResponse('La redirección de esta noticia no es accesible desde el lector limpio.');
+        }
+        if (!isSafePublicUrl(nextUrl) || !(await isSafePublicHost(nextUrl))) {
+          return blockedResponse('La redirección de esta noticia no es accesible desde el lector limpio.');
+        }
+        currentUrl = nextUrl;
+        continue;
+      }
+      break;
     }
 
+    if (!res || !res.ok) {
+      return blockedResponse(BLOCKED_MESSAGE);
+    }
+
+    const finalUrl = res.url || currentUrl;
     const html = await res.text();
     const { document } = parseHTML(html);
 
@@ -171,7 +251,7 @@ export async function fetchCleanArticle(targetUrl: string): Promise<CleanArticle
       document.querySelector('meta[property="og:image"]')?.getAttribute('content') ||
       document.querySelector('meta[name="twitter:image"]')?.getAttribute('content') ||
       null;
-    const safeOgImage = ogImg ? toAbsoluteUrl(ogImg, res.url || targetUrl) : null;
+    const safeOgImage = ogImg ? toAbsoluteUrl(ogImg, finalUrl) : null;
 
     const reader = new Readability(document as unknown as Document);
     const parsed = reader.parse();
@@ -192,7 +272,7 @@ export async function fetchCleanArticle(targetUrl: string): Promise<CleanArticle
       };
     }
 
-    const sanitized = sanitizeArticleHtml(parsed.content, res.url || targetUrl);
+    const sanitized = sanitizeArticleHtml(parsed.content, finalUrl);
     const wordCount = sanitized.text ? sanitized.text.split(/\s+/).filter(Boolean).length : 0;
 
     if (sanitized.text.length < 220 || wordCount < 40) {
@@ -225,19 +305,7 @@ export async function fetchCleanArticle(targetUrl: string): Promise<CleanArticle
       fetchedAt: now,
     };
   } catch {
-    return {
-      canonicalUrl,
-      title: '',
-      byline: null,
-      siteName: null,
-      imageUrl: null,
-      contentHtml: '',
-      wordCount: 0,
-      readingMinutes: 1,
-      blocked: true,
-      blockedReason: BLOCKED_MESSAGE,
-      fetchedAt: now,
-    };
+    return blockedResponse(BLOCKED_MESSAGE);
   } finally {
     clearTimeout(timer);
   }

@@ -1,24 +1,63 @@
 import { TrendingDown, TrendingUp } from 'lucide-react';
-import type { MarketQuote } from '../../../shared/types';
-import { formatQuotePrice } from '../lib/sections';
+import type { ExchangeStatus, MarketQuote } from '../../../shared/types';
+import {
+  formatQuotePrice,
+  getExchangeBadgeMeta,
+  getExchangeShortName,
+} from '../lib/sections';
 import { Sparkline } from './Sparkline';
 
 interface MarketStripProps {
   quotes: MarketQuote[];
+  exchanges?: ExchangeStatus[];
   onOpenBolsa: () => void;
 }
 
-export function MarketStrip({ quotes, onOpenBolsa }: MarketStripProps) {
+export function MarketStrip({ quotes, exchanges = [], onOpenBolsa }: MarketStripProps) {
   const benchmarks = quotes.filter((q) => q.group === 'indices' && q.ok).slice(0, 5);
-  if (benchmarks.length === 0) return null;
+  if (benchmarks.length === 0 && exchanges.length === 0) return null;
 
   return (
     <section
       aria-label="Indicadores de mercado"
-      className="rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2.5 shadow-sm sm:px-4"
+      className="max-w-full space-y-2 overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2.5 shadow-sm sm:px-4"
     >
-      <div className="flex items-center gap-3 overflow-x-auto pb-0.5">
-        <div className="flex flex-1 items-center gap-2.5 sm:gap-3">
+      {(exchanges.length > 0 || benchmarks.length > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {exchanges.map((ex) => {
+              const badge = getExchangeBadgeMeta(ex.state);
+              const shortName = getExchangeShortName(ex);
+              return (
+                <button
+                  key={ex.id}
+                  type="button"
+                  onClick={onOpenBolsa}
+                  title={`${ex.name}: ${ex.label} (${ex.localHours})`}
+                  aria-label={`${ex.name}: ${ex.label}. Horario ${ex.localHours}`}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold transition hover:opacity-85 ${badge.pillClass}`}
+                >
+                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${badge.dotClass}`} />
+                  <span className="whitespace-nowrap">
+                    {shortName} · {ex.label}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={onOpenBolsa}
+            className="shrink-0 rounded-full bg-[#0f5257]/10 px-2.5 py-0.5 text-[10px] font-semibold text-[#0c4246] transition hover:bg-[#0f5257]/20 dark:bg-[#5ec2c6]/15 dark:text-[#8fdde0]"
+          >
+            Ver Watchlist →
+          </button>
+        </div>
+      )}
+
+      {benchmarks.length > 0 && (
+        <div className="flex gap-2 overflow-x-auto pb-0.5 lg:grid lg:grid-cols-5 lg:gap-2.5 lg:overflow-visible lg:pb-0">
           {benchmarks.map((q) => {
             const pct = q.changePercent ?? 0;
             const positive = pct >= 0;
@@ -27,19 +66,19 @@ export function MarketStrip({ quotes, onOpenBolsa }: MarketStripProps) {
                 key={q.symbol}
                 type="button"
                 onClick={onOpenBolsa}
-                className="flex shrink-0 items-center gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-left transition hover:border-[#0f5257]/60 hover:bg-[var(--paper-elevated)]"
+                className="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-left transition hover:border-[#0f5257]/60 hover:bg-[var(--paper-elevated)] lg:min-w-0"
               >
-                <div className="leading-tight">
-                  <p className="text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">
+                <div className="min-w-0 leading-tight">
+                  <p className="truncate text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">
                     {q.label}
                   </p>
-                  <div className="mt-0.5 flex items-center gap-1.5">
+                  <div className="mt-0.5 flex items-center gap-1">
                     <span className="text-xs font-bold tabular-nums text-[var(--ink)]">
                       {formatQuotePrice(q.price, q.currency, q.symbol)}
                     </span>
                     {q.changePercent !== null && (
                       <span
-                        className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold tabular-nums ${
+                        className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9.5px] font-semibold tabular-nums ${
                           positive
                             ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
                             : 'bg-[#b42318]/12 text-[#b42318] dark:text-[#f87171]'
@@ -52,20 +91,12 @@ export function MarketStrip({ quotes, onOpenBolsa }: MarketStripProps) {
                     )}
                   </div>
                 </div>
-                <Sparkline values={q.sparkline} positive={positive} width={44} height={18} />
+                <Sparkline values={q.sparkline} positive={positive} width={38} height={18} />
               </button>
             );
           })}
         </div>
-
-        <button
-          type="button"
-          onClick={onOpenBolsa}
-          className="hidden shrink-0 rounded-xl bg-[#0f5257]/10 px-3 py-2 text-[11px] font-semibold text-[#0c4246] transition hover:bg-[#0f5257]/20 dark:bg-[#5ec2c6]/15 dark:text-[#8fdde0] lg:inline-flex"
-        >
-          Ver Watchlist →
-        </button>
-      </div>
+      )}
     </section>
   );
 }

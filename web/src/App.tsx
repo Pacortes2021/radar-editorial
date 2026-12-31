@@ -26,8 +26,10 @@ import { SavedList } from './components/SavedList';
 import { EditionsHistory } from './components/EditionsHistory';
 import { CurateModal } from './components/CurateModal';
 import { MobileModal } from './components/MobileModal';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { SECTION_LIST, SECTION_META } from './lib/sections';
 import type {
+  ExchangeStatus,
   MarketQuote,
   RadarEdition,
   RadarEditionDetail,
@@ -41,20 +43,35 @@ import type {
 type TabId = 'portada' | 'guardadas' | 'personalizar' | 'historial';
 type MediaFilter = 'todo' | 'article' | 'video';
 
+const THEME_STORAGE_KEY = 'radar-editorial-theme';
+
+function getInitialDarkTheme(): boolean {
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored === 'dark') return true;
+    if (stored === 'light') return false;
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const [tab, setTab] = useState<TabId>('portada');
-  const [dark, setDark] = useState(false);
+  const [dark, setDark] = useState<boolean>(getInitialDarkTheme);
   const [editions, setEditions] = useState<RadarEdition[]>([]);
   const [activeEdition, setActiveEdition] = useState<RadarEditionDetail | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [saved, setSaved] = useState<SavedArticle[]>([]);
   const [quotes, setQuotes] = useState<MarketQuote[]>([]);
+  const [exchanges, setExchanges] = useState<ExchangeStatus[]>([]);
   const [marketsUpdatedAt, setMarketsUpdatedAt] = useState<string | null>(null);
   const [refreshingMarkets, setRefreshingMarkets] = useState(false);
   const [loading, setLoading] = useState(true);
   const [collecting, setCollecting] = useState(false);
   const [curateOpen, setCurateOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [searchModalOpen, setSearchModalOpen] = useState(false);
   const [selectedSection, setSelectedSection] = useState<SectionId | 'todas'>('todas');
   const [mediaFilter, setMediaFilter] = useState<MediaFilter>('todo');
   const [searchQuery, setSearchQuery] = useState('');
@@ -70,13 +87,58 @@ export default function App() {
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, dark ? 'dark' : 'light');
+    } catch {
+      // ignore storage errors
+    }
   }, [dark]);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase() ?? '';
+      const isEditable =
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(target?.isContentEditable);
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchModalOpen((open) => !open);
+        return;
+      }
+
+      if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !isEditable) {
+        e.preventDefault();
+        setSearchModalOpen(true);
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (searchModalOpen) {
+          setSearchModalOpen(false);
+        } else if (readerItem) {
+          setReaderItem(null);
+        } else if (curateOpen) {
+          setCurateOpen(false);
+        } else if (mobileOpen) {
+          setMobileOpen(false);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [searchModalOpen, readerItem, curateOpen, mobileOpen]);
 
   const loadMarkets = useCallback(async (force = false) => {
     if (force) setRefreshingMarkets(true);
     try {
       const m = await api.getMarkets(force);
       setQuotes(m.quotes);
+      setExchanges(m.exchanges ?? []);
       setMarketsUpdatedAt(m.updatedAt);
     } catch {
       // keep existing quotes silently
@@ -114,6 +176,12 @@ export default function App() {
 
   const savedUrls = useMemo(() => new Set(saved.map((s) => s.url)), [saved]);
   const showImages = profile?.readingPreferences.showImages ?? true;
+  const totalItemsCount = activeEdition?.items.length ?? 0;
+  const readItemsCount = useMemo(
+    () => (activeEdition?.items ?? []).filter((it) => it.isRead).length,
+    [activeEdition?.items],
+  );
+  const readPercent = totalItemsCount > 0 ? Math.round((readItemsCount / totalItemsCount) * 100) : 0;
 
   const filteredItems = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -224,6 +292,43 @@ export default function App() {
     }
   };
 
+  const handleSaveHighlight = async (item: RadarItem, quote: string) => {
+    try {
+      const { article } = await api.addHighlight({
+        itemId: item.id,
+        section: item.section,
+        title: item.titleEs || item.title,
+        url: item.url,
+        imageUrl: item.imageUrl,
+        summarySimpleEs: item.summarySimpleEs || item.rawSnippet,
+        quote,
+      });
+      setSaved((prev) => {
+        const exists = prev.some((s) => s.id === article.id);
+        return exists ? prev.map((s) => (s.id === article.id ? article : s)) : [article, ...prev];
+      });
+      showToast('Frase guardada en tus notas.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo guardar la frase.');
+      throw err;
+    }
+  };
+
+  const handleImportOpml = async (xml: string) => {
+    try {
+      const { profile: updated, addedCount } = await api.importOpml(xml);
+      setProfile(updated);
+      showToast(
+        addedCount > 0
+          ? `Listo: se importaron ${addedCount} fuente${addedCount === 1 ? '' : 's'} nueva${addedCount === 1 ? '' : 's'}.`
+          : 'No había fuentes nuevas en ese archivo OPML.',
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'No se pudo importar el archivo OPML.');
+      throw err;
+    }
+  };
+
   const handleAddTicker = async (symbol: string) => {
     try {
       const res = await api.addWatchlistTicker(symbol);
@@ -288,23 +393,37 @@ export default function App() {
   return (
     <div className="min-h-screen bg-[var(--paper)] text-[var(--ink)]">
       {/* Masthead */}
-      <header className="sticky top-0 z-30 border-b border-[var(--line)] bg-[var(--paper)]/92 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6 sm:py-3.5">
-          <div className="flex items-center gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] sm:h-10 sm:w-10">
+      <header className="sticky top-0 z-30 bg-[var(--paper)]/94 backdrop-blur-md">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 px-4 py-3 sm:gap-3 sm:px-6 sm:py-3.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] shadow-sm sm:h-10 sm:w-10">
               <Newspaper className="h-5 w-5" />
             </div>
-            <div>
-              <h1 className="font-editorial text-2xl leading-none tracking-tight text-[var(--ink)] sm:text-3xl">
+            <div className="min-w-0">
+              <h1 className="font-editorial truncate text-2xl leading-none tracking-tight text-[var(--ink)] sm:text-3xl">
                 Radar Editorial
               </h1>
-              <p className="mt-0.5 text-[11px] text-[var(--ink-soft)]">
+              <p className="mt-0.5 truncate text-[11px] text-[var(--ink-soft)]">
                 {todayPretty} · Tu diario personal sin ruido
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 sm:gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => setSearchModalOpen(true)}
+              aria-label="Buscar en todo tu diario"
+              title="Buscar en tus ediciones y notas (⌘K)"
+              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] sm:px-3"
+            >
+              <Search className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden md:inline">Buscar</span>
+              <kbd className="hidden rounded border border-[var(--line)] bg-[var(--paper)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-soft)] md:inline-block">
+                ⌘K
+              </kbd>
+            </button>
+
             <span
               title="Definiremos el formato de podcast y las voces en la Fase 2"
               className="hidden items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--paper-muted)]/70 px-3 py-1.5 text-[11px] font-medium text-[var(--ink-soft)] lg:inline-flex"
@@ -316,17 +435,18 @@ export default function App() {
             <button
               type="button"
               onClick={() => setMobileOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 py-2 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] sm:px-3"
+              aria-label="Abrir en tu celular con código QR"
+              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] sm:px-3"
               title="Abrir en tu celular con código QR"
             >
-              <Smartphone className="h-3.5 w-3.5" />
+              <Smartphone className="h-3.5 w-3.5 shrink-0" />
               <span className="hidden sm:inline">Celular / QR</span>
             </button>
 
             <button
               type="button"
               onClick={() => setCurateOpen(true)}
-              className="hidden items-center gap-1.5 rounded-xl border border-[var(--ok)]/40 bg-[var(--ok-soft)] px-3 py-2 text-xs font-semibold text-[var(--ok)] transition hover:opacity-85 md:inline-flex"
+              className="hidden h-9 items-center gap-1.5 rounded-xl border border-[var(--ok)]/40 bg-[var(--ok-soft)] px-3 text-xs font-semibold text-[var(--ok)] transition hover:opacity-85 md:inline-flex"
             >
               <Sparkles className="h-3.5 w-3.5" />
               <span>Curar con Antigravity</span>
@@ -336,7 +456,8 @@ export default function App() {
               type="button"
               onClick={handleCollect}
               disabled={collecting}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 py-2 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-60 sm:px-3"
+              aria-label="Actualizar noticias y cotizaciones"
+              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-60 sm:px-3"
               title="Actualizar noticias y cotizaciones"
             >
               {collecting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
@@ -347,31 +468,75 @@ export default function App() {
               type="button"
               onClick={() => setDark((d) => !d)}
               aria-label="Cambiar modo claro u oscuro"
-              className="flex h-9 w-9 items-center justify-center rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] text-[var(--ink-soft)] hover:text-[var(--ink)]"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] text-[var(--ink-soft)] transition hover:text-[var(--ink)]"
             >
               {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
           </div>
         </div>
 
-        {/* Desktop navigation */}
-        <nav className="mx-auto hidden max-w-6xl gap-1 px-6 pb-2.5 sm:flex">
-          {navTabs.map(({ id, fullLabel, icon: Icon }) => (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition ${
-                tab === id
-                  ? 'bg-[var(--ink)] text-[var(--paper)]'
-                  : 'text-[var(--ink-soft)] hover:bg-[var(--paper-muted)] hover:text-[var(--ink)]'
-              }`}
+        {/* Desktop navigation + reading progress pill */}
+        <nav className="mx-auto hidden max-w-6xl items-center justify-between gap-3 px-6 pb-2.5 sm:flex">
+          <div className="flex items-center gap-1">
+            {navTabs.map(({ id, fullLabel, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setTab(id)}
+                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition ${
+                  tab === id
+                    ? 'bg-[var(--ink)] text-[var(--paper)]'
+                    : 'text-[var(--ink-soft)] hover:bg-[var(--paper-muted)] hover:text-[var(--ink)]'
+                }`}
+              >
+                <Icon className="h-3.5 w-3.5" />
+                <span>{fullLabel}</span>
+              </button>
+            ))}
+          </div>
+
+          {totalItemsCount > 0 && (
+            <div
+              aria-label={`Progreso de lectura: ${readItemsCount} de ${totalItemsCount} noticias leídas`}
+              className="inline-flex shrink-0 items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-1 text-[11px] font-semibold tabular-nums text-[var(--ink-soft)]"
             >
-              <Icon className="h-3.5 w-3.5" />
-              <span>{fullLabel}</span>
-            </button>
-          ))}
+              <span>
+                Leídas {readItemsCount}/{totalItemsCount}
+              </span>
+              <span className="h-1.5 w-16 overflow-hidden rounded-full bg-[var(--paper-muted)]">
+                <span
+                  style={{ width: `${readPercent}%` }}
+                  className="block h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                />
+              </span>
+            </div>
+          )}
         </nav>
+
+        {/* Mobile reading progress pill */}
+        {totalItemsCount > 0 && (
+          <div className="flex items-center justify-between gap-2 px-4 pb-2 sm:hidden">
+            <span className="truncate text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">
+              Edición de hoy
+            </span>
+            <div
+              aria-label={`Progreso de lectura: ${readItemsCount} de ${totalItemsCount} noticias leídas`}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 py-0.5 text-[10px] font-semibold tabular-nums text-[var(--ink-soft)]"
+            >
+              <span>
+                Leídas {readItemsCount}/{totalItemsCount}
+              </span>
+              <span className="h-1.5 w-12 overflow-hidden rounded-full bg-[var(--paper-muted)]">
+                <span
+                  style={{ width: `${readPercent}%` }}
+                  className="block h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                />
+              </span>
+            </div>
+          </div>
+        )}
+
+        <div className="editorial-masthead-rule" aria-hidden="true" />
       </header>
 
       <main className="mx-auto max-w-6xl space-y-6 px-4 pt-5 pb-24 sm:space-y-7 sm:px-6 sm:pt-6 sm:pb-10">
@@ -385,7 +550,11 @@ export default function App() {
             <>
               {/* Live Market Strip */}
               {selectedSection === 'todas' && (
-                <MarketStrip quotes={quotes} onOpenBolsa={() => jumpToSection('bolsa')} />
+                <MarketStrip
+                  quotes={quotes}
+                  exchanges={exchanges}
+                  onOpenBolsa={() => jumpToSection('bolsa')}
+                />
               )}
 
               {selectedSection === 'todas' && mediaFilter === 'todo' && !searchQuery.trim() && (
@@ -481,7 +650,7 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-3">
-                  <div className="relative flex-1 sm:max-w-xs">
+                  <div className="relative w-full sm:max-w-xs sm:flex-1">
                     <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--ink-soft)]" />
                     <input
                       type="search"
@@ -518,6 +687,7 @@ export default function App() {
               {selectedSection === 'bolsa' && (
                 <BolsaDashboard
                   quotes={quotes}
+                  exchanges={exchanges}
                   updatedAt={marketsUpdatedAt}
                   refreshing={refreshingMarkets}
                   onRefresh={() => loadMarkets(true)}
@@ -623,6 +793,7 @@ export default function App() {
             onSave={handleSaveProfile}
             onAddTopic={handleAddTopic}
             onAddYoutube={handleAddYoutube}
+            onImportOpml={handleImportOpml}
           />
         ) : (
           <EditionsHistory
@@ -663,6 +834,14 @@ export default function App() {
         onToggleSave={handleToggleSave}
         onToggleRead={handleToggleRead}
         onFeedback={handleFeedback}
+        onSaveHighlight={handleSaveHighlight}
+      />
+
+      <GlobalSearchModal
+        open={searchModalOpen}
+        onClose={() => setSearchModalOpen(false)}
+        onOpenItem={(it) => setReaderItem(it)}
+        onOpenSaved={() => setTab('guardadas')}
       />
 
       <CurateModal open={curateOpen} onClose={() => setCurateOpen(false)} />

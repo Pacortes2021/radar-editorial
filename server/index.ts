@@ -13,6 +13,7 @@ import {
   lookupAndValidateTicker,
 } from './markets.js';
 import { PROJECT_ROOT, SAVED_EXPORT_PATH, WEB_DIST_DIR } from './paths.js';
+import { exportProfileToOpml, parseOpmlFeeds } from './opml.js';
 import { buildGoogleNewsTopicUrl, loadProfile, saveProfile } from './profile.js';
 import { fetchCleanArticle } from './reader.js';
 import { deduplicateAndScore } from './scoring.js';
@@ -164,6 +165,15 @@ app.get('/api/markets/ticker-news/:symbol', async (req, res) => {
   }
 });
 
+app.get('/api/search', (req, res) => {
+  const q = String(req.query.q ?? '').trim();
+  if (q.length < 2) {
+    res.json({ query: q, items: [], saved: [] });
+    return;
+  }
+  res.json(db.searchAll(q));
+});
+
 app.get('/api/profile', (_req, res) => {
   res.json({ profile: loadProfile() });
 });
@@ -176,6 +186,51 @@ app.put('/api/profile', (req, res) => {
   }
   invalidateMarketCache();
   res.json({ profile: saveProfile(next) });
+});
+
+app.get('/api/profile/opml', (_req, res) => {
+  const opml = exportProfileToOpml(loadProfile());
+  res.setHeader('Content-Type', 'text/xml; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="radar-editorial-fuentes.opml"');
+  res.send(opml);
+});
+
+app.post('/api/profile/opml', (req, res) => {
+  const xml = typeof req.body?.xml === 'string' ? req.body.xml.trim() : '';
+  if (!xml) {
+    res.status(400).json({ error: 'Envía un contenido OPML válido.' });
+    return;
+  }
+  const parsedFeeds = parseOpmlFeeds(xml);
+  const profile = loadProfile();
+  const normalizeFeedUrl = (u: string) => u.trim().replace(/\/+$/, '');
+  const existingUrls = new Set(profile.feeds.map((f) => normalizeFeedUrl(f.url)));
+  let addedCount = 0;
+
+  for (const feed of parsedFeeds) {
+    const normalized = normalizeFeedUrl(feed.url);
+    if (!normalized || existingUrls.has(normalized)) continue;
+    existingUrls.add(normalized);
+    const slug = feed.name
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')
+      .slice(0, 32);
+    profile.feeds.push({
+      id: `opml-${slug || 'feed'}-${Date.now().toString(36)}-${addedCount}`,
+      name: feed.name,
+      url: feed.url.trim(),
+      section: feed.section,
+      enabled: true,
+      isYoutube: feed.url.includes('youtube.com/feeds/videos.xml'),
+    });
+    addedCount += 1;
+  }
+
+  saveProfile(profile);
+  res.json({ profile, addedCount });
 });
 
 app.post('/api/profile/topic', (req, res) => {
@@ -290,6 +345,27 @@ app.post('/api/saved', (req, res) => {
     summarySimpleEs: summarySimpleEs ? String(summarySimpleEs) : '',
     notes: notes ? String(notes) : '',
     status: (status as SavedStatus) ?? 'por_leer',
+  });
+  res.status(201).json({ article });
+});
+
+app.post('/api/saved/highlight', (req, res) => {
+  const { itemId, section, title, url, imageUrl, summarySimpleEs, quote } = req.body ?? {};
+  const cleanTitle = String(title ?? '').trim();
+  const cleanUrl = String(url ?? '').trim();
+  const cleanQuote = String(quote ?? '').replace(/\s+/g, ' ').trim();
+  if (!cleanTitle || !cleanUrl || cleanQuote.length < 10) {
+    res.status(400).json({ error: 'Título, URL y cita (mínimo 10 caracteres) son obligatorios.' });
+    return;
+  }
+  const article = db.appendHighlightToSaved({
+    itemId: itemId ?? null,
+    section: (section as SectionId) ?? 'actualidad',
+    title: cleanTitle,
+    url: cleanUrl,
+    imageUrl: imageUrl ? String(imageUrl) : null,
+    summarySimpleEs: summarySimpleEs ? String(summarySimpleEs) : '',
+    quote: cleanQuote,
   });
   res.status(201).json({ article });
 });

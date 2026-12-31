@@ -1,6 +1,8 @@
 import type {
   CleanArticle,
   CollectorFeedStatus,
+  ExchangeStatus,
+  GlobalSearchResponse,
   MarketQuote,
   MarketSymbolGroup,
   NetworkInfo,
@@ -45,7 +47,7 @@ export const api = {
       `/api/items/${encodeURIComponent(id)}/article${refresh ? '?refresh=1' : ''}`,
     ),
   getMarkets: (refresh = false) =>
-    request<{ quotes: MarketQuote[]; updatedAt: string; cached: boolean }>(
+    request<{ quotes: MarketQuote[]; exchanges: ExchangeStatus[]; updatedAt: string; cached: boolean }>(
       `/api/markets${refresh ? '?refresh=1' : ''}`,
     ),
   addWatchlistTicker: (symbol: string, group?: MarketSymbolGroup) =>
@@ -108,6 +110,26 @@ export const api = {
       method: 'DELETE',
     }),
   getNetworkInfo: () => request<NetworkInfo>('/api/network-info'),
+  searchGlobal: (q: string) =>
+    request<GlobalSearchResponse>(`/api/search?q=${encodeURIComponent(q)}`),
+  addHighlight: (payload: {
+    itemId?: string | null;
+    section: SectionId;
+    title: string;
+    url: string;
+    imageUrl?: string | null;
+    summarySimpleEs?: string;
+    quote: string;
+  }) =>
+    request<{ article: SavedArticle }>('/api/saved/highlight', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  importOpml: (xml: string) =>
+    request<{ profile: UserProfile; addedCount: number }>('/api/profile/opml', {
+      method: 'POST',
+      body: JSON.stringify({ xml }),
+    }),
   getAntigravityPrompt: () =>
     request<{ projectRoot: string; skillPath: string; prompt: string; steps: string[] }>(
       '/api/antigravity-prompt',

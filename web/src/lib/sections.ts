@@ -1,4 +1,4 @@
-import type { SectionId } from '../../shared/types';
+import type { ExchangeState, ExchangeStatus, SectionId } from '../../../shared/types';
 
 export const SECTION_LIST: SectionId[] = [
   'actualidad',
@@ -88,4 +88,44 @@ export function formatQuotePrice(price: number | null, currency: string, symbol:
     return `$${price.toLocaleString('es-CL', { maximumFractionDigits: price >= 100 ? 0 : 1 })}`;
   }
   return `US$${price.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+export function formatVolume(volume: number | null | undefined): string {
+  if (volume === null || volume === undefined || !Number.isFinite(volume) || volume <= 0) return '—';
+  if (volume >= 1_000_000_000) {
+    return `${(volume / 1_000_000_000).toLocaleString('es-CL', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} B`;
+  }
+  if (volume >= 1_000_000) {
+    return `${(volume / 1_000_000).toLocaleString('es-CL', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} M`;
+  }
+  if (volume >= 1_000) {
+    return `${Math.round(volume / 1_000).toLocaleString('es-CL')} mil`;
+  }
+  return volume.toLocaleString('es-CL');
+}
+
+export function getExchangeBadgeMeta(state: ExchangeState): {
+  pillClass: string;
+  dotClass: string;
+} {
+  if (state === 'open') {
+    return {
+      pillClass: 'border-[var(--ok)]/30 bg-[var(--ok-soft)] text-[var(--ok)]',
+      dotClass: 'bg-[var(--ok)] animate-pulse',
+    };
+  }
+  if (state === 'pre' || state === 'post') {
+    return {
+      pillClass: 'border-[var(--warn)]/30 bg-[var(--warn-soft)] text-[var(--warn)]',
+      dotClass: 'bg-[var(--warn)]',
+    };
+  }
+  return {
+    pillClass: 'border-[var(--line)] bg-[var(--paper-muted)] text-[var(--ink-soft)]',
+    dotClass: 'bg-[var(--ink-soft)]/70',
+  };
+}
+
+export function getExchangeShortName(exchange: ExchangeStatus): string {
+  return exchange.id === 'ny' ? 'Wall Street' : 'Santiago';
 }

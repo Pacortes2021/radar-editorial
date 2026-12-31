@@ -120,14 +120,35 @@ export function tokenizeTitle(title: string): Set<string> {
   return new Set(clean.split(/\s+/).filter((token) => token.length >= 3 && !STOP_WORDS.has(token)));
 }
 
+export function intersectionSize(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
+  let intersection = 0;
+  for (const token of small) {
+    if (large.has(token)) intersection += 1;
+  }
+  return intersection;
+}
+
 export function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
   if (a.size === 0 || b.size === 0) return 0;
-  let intersection = 0;
-  for (const token of a) {
-    if (b.has(token)) intersection += 1;
-  }
+  const intersection = intersectionSize(a, b);
   const union = a.size + b.size - intersection;
   return union === 0 ? 0 : intersection / union;
+}
+
+export function overlapCoefficient(a: Set<string>, b: Set<string>): number {
+  const minSize = Math.min(a.size, b.size);
+  if (minSize === 0) return 0;
+  return intersectionSize(a, b) / minSize;
+}
+
+function isWithinHoursWindow(a?: string, b?: string, maxHours = 48): boolean {
+  if (!a || !b) return true;
+  const msA = Date.parse(a);
+  const msB = Date.parse(b);
+  if (!Number.isFinite(msA) || !Number.isFinite(msB)) return true;
+  return Math.abs(msA - msB) <= maxHours * 3_600_000;
 }
 
 function recencyBonus(publishedAt?: string, nowMs = Date.now()): number {
@@ -174,9 +195,16 @@ export function deduplicateAndScore(
     const canonicalUrl = canonicalizeUrl(item.url);
     const tokens = tokenizeTitle(item.title);
 
+    const sourceWithTitle: SourceBadge = { ...item.source, articleTitle: item.title.trim() };
+
     let match = groups.find((g) => g.canonicalUrl === canonicalUrl);
-    if (!match && tokens.size >= 4 && item.mediaType === 'article') {
-      match = groups.find((g) => g.mediaType === 'article' && jaccardSimilarity(g.tokens, tokens) >= 0.65);
+    if (!match && tokens.size >= 3 && item.mediaType === 'article') {
+      match = groups.find((g) => {
+        if (g.mediaType !== 'article' || g.section !== item.section) return false;
+        if (!isWithinHoursWindow(g.publishedAt, item.publishedAt, 48)) return false;
+        if (jaccardSimilarity(g.tokens, tokens) >= 0.45) return true;
+        return intersectionSize(g.tokens, tokens) >= 3 && overlapCoefficient(g.tokens, tokens) >= 0.62;
+      });
     }
 
     if (match) {
@@ -184,7 +212,7 @@ export function deduplicateAndScore(
         (s) => s.label.toLowerCase() === item.source.label.toLowerCase(),
       );
       if (!hasOutlet) {
-        match.sources.push(item.source);
+        match.sources.push(sourceWithTitle);
       }
       match.rawSnippet = mergeSnippet(match.rawSnippet, item.snippet);
       if (!match.imageUrl && item.imageUrl) match.imageUrl = item.imageUrl;
@@ -200,7 +228,7 @@ export function deduplicateAndScore(
         rawSnippet: item.snippet.trim().slice(0, 420),
         imageUrl: item.imageUrl,
         section: item.section,
-        sources: [item.source],
+        sources: [sourceWithTitle],
         mediaType: item.mediaType,
         videoId: item.videoId,
         publishedAt: item.publishedAt,

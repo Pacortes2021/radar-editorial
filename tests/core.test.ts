@@ -1,9 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { cleanText, extractImageUrl, parseFeedXml } from '../server/collectors/rss.js';
-import { computeDailyChange } from '../server/markets.js';
-import { isSafePublicUrl, sanitizeArticleHtml } from '../server/reader.js';
-import { canonicalizeUrl, deduplicateAndScore } from '../server/scoring.js';
+import { computeDailyChange, computeExchangeStatuses } from '../server/markets.js';
+import { exportProfileToOpml, parseOpmlFeeds } from '../server/opml.js';
+import { isPrivateIpAddress, isSafePublicUrl, sanitizeArticleHtml } from '../server/reader.js';
+import { canonicalizeUrl, deduplicateAndScore, overlapCoefficient } from '../server/scoring.js';
 import { DEFAULT_PROFILE, SECTION_ORDER } from '../server/profile.js';
 import { RadarDB } from '../server/db.js';
 import type { RawCollectedItem } from '../shared/types.js';
@@ -182,6 +183,251 @@ describe('RadarDB article_cache & mediaType', () => {
 
       const cached = db.getCachedArticle('https://ejemplo.cl/nota');
       assert.equal(cached?.title, 'Nota limpia');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('Wave 4: clustering, horarios de bolsa, SSRF IPv6, OPML, búsqueda y citas', () => {
+  it('agrupa noticias del mismo evento de medios chilenos distintos dentro de 48h y guarda articleTitle sin mutar', () => {
+    const now = Date.now();
+    const sourceA = {
+      feedId: 'cooperativa',
+      label: 'Cooperativa',
+      url: 'https://cooperativa.cl',
+      section: 'economia' as const,
+    };
+    const sourceB = {
+      feedId: 'df',
+      label: 'Diario Financiero',
+      url: 'https://df.cl',
+      section: 'economia' as const,
+    };
+    const sourceOld = {
+      feedId: 'chocale',
+      label: 'Chocale',
+      url: 'https://chocale.cl',
+      section: 'economia' as const,
+    };
+
+    const raw: RawCollectedItem[] = [
+      {
+        url: 'https://cooperativa.cl/noticias/banco-central-mantiene-tasa',
+        title: 'Banco Central mantiene tasa de interés en Chile tras reunión mensual',
+        snippet: 'El Consejo decidió conservar la TPM sin cambios.',
+        imageUrl: null,
+        section: 'economia',
+        mediaType: 'article',
+        videoId: null,
+        publishedAt: new Date(now - 2 * 3_600_000).toISOString(),
+        source: sourceA,
+      },
+      {
+        url: 'https://www.df.cl/mercados/banco-central-tasa-interes-chile',
+        title: 'Banco Central mantiene tasa de interés en Chile',
+        snippet: 'Decisión unánime del emisor.',
+        imageUrl: null,
+        section: 'economia',
+        mediaType: 'article',
+        videoId: null,
+        publishedAt: new Date(now - 10 * 3_600_000).toISOString(),
+        source: sourceB,
+      },
+      {
+        url: 'https://chocale.cl/banco-central-tasa-interes-mes-pasado',
+        title: 'Banco Central mantiene tasa de interés en Chile',
+        snippet: 'Nota de hace varios días.',
+        imageUrl: null,
+        section: 'economia',
+        mediaType: 'article',
+        videoId: null,
+        publishedAt: new Date(now - 72 * 3_600_000).toISOString(),
+        source: sourceOld,
+      },
+    ];
+
+    const ranked = deduplicateAndScore(raw, DEFAULT_PROFILE, now);
+    assert.equal(ranked.length, 2);
+    const merged = ranked.find((r) => r.sources.length === 2);
+    assert.ok(merged);
+    assert.equal(
+      merged.sources[0].articleTitle,
+      'Banco Central mantiene tasa de interés en Chile tras reunión mensual',
+    );
+    assert.equal(merged.sources[1].articleTitle, 'Banco Central mantiene tasa de interés en Chile');
+    assert.equal('articleTitle' in sourceA, false);
+    assert.equal('articleTitle' in sourceB, false);
+    assert.equal(overlapCoefficient(new Set(), new Set(['a'])), 0);
+  });
+
+  it('calcula estado de Wall Street y Santiago (lunes 11:00 NY abierta vs sábado cerrada)', () => {
+    // 2026-12-28T16:00:00Z = lunes 11:00 EST (NY) / lunes 13:00 CLST (Santiago)
+    const mondayMs = Date.parse('2026-12-28T16:00:00Z');
+    const openStatuses = computeExchangeStatuses([], mondayMs);
+    const nyOpen = openStatuses.find((e) => e.id === 'ny');
+    const clOpen = openStatuses.find((e) => e.id === 'santiago');
+    assert.equal(nyOpen?.state, 'open');
+    assert.equal(nyOpen?.label, 'Abierta');
+    assert.equal(clOpen?.state, 'open');
+    assert.equal(clOpen?.label, 'Abierta');
+
+    // 2026-12-26T16:00:00Z = sábado 11:00 EST (NY) / sábado 13:00 CLST (Santiago)
+    const saturdayMs = Date.parse('2026-12-26T16:00:00Z');
+    const closedStatuses = computeExchangeStatuses(
+      [
+        {
+          symbol: '^GSPC',
+          label: 'S&P 500',
+          group: 'indices',
+          price: 6000,
+          previousClose: 5990,
+          change: 10,
+          changePercent: 0.17,
+          currency: 'USD',
+          sparkline: [],
+          marketTime: null,
+          ok: true,
+          marketState: 'open',
+        },
+      ],
+      saturdayMs,
+    );
+    assert.equal(closedStatuses.find((e) => e.id === 'ny')?.state, 'closed');
+    assert.equal(closedStatuses.find((e) => e.id === 'ny')?.label, 'Cerrada');
+    assert.equal(closedStatuses.find((e) => e.id === 'santiago')?.state, 'closed');
+    assert.equal(closedStatuses.find((e) => e.id === 'santiago')?.label, 'Cerrada');
+  });
+
+  it('detecta IPs privadas IPv4, IPv6 y mapeadas ::ffff: y permite públicas', () => {
+    assert.equal(isPrivateIpAddress('10.0.0.1'), true);
+    assert.equal(isPrivateIpAddress('127.0.0.1'), true);
+    assert.equal(isPrivateIpAddress('169.254.169.254'), true);
+    assert.equal(isPrivateIpAddress('172.16.0.5'), true);
+    assert.equal(isPrivateIpAddress('192.168.1.10'), true);
+    assert.equal(isPrivateIpAddress('100.64.0.1'), true);
+    assert.equal(isPrivateIpAddress('0.0.0.0'), true);
+    assert.equal(isPrivateIpAddress('::'), true);
+    assert.equal(isPrivateIpAddress('::1'), true);
+    assert.equal(isPrivateIpAddress('fe80::1%en0'), true);
+    assert.equal(isPrivateIpAddress('fd12:3456::1'), true);
+    assert.equal(isPrivateIpAddress('::ffff:127.0.0.1'), true);
+    assert.equal(isPrivateIpAddress('[::ffff:10.0.0.2]'), true);
+    assert.equal(isPrivateIpAddress('::ffff:7f00:1'), true);
+    assert.equal(isPrivateIpAddress('1.1.1.1'), false);
+    assert.equal(isPrivateIpAddress('2606:4700:4700::1111'), false);
+    assert.equal(isPrivateIpAddress('::ffff:1.1.1.1'), false);
+  });
+
+  it('exporta e importa OPML preservando las 6 secciones y rechazando javascript:', () => {
+    const opml = exportProfileToOpml(DEFAULT_PROFILE);
+    const parsed = parseOpmlFeeds(opml);
+    assert.equal(parsed.length, DEFAULT_PROFILE.feeds.length);
+    const sections = new Set(parsed.map((f) => f.section));
+    assert.deepEqual(Array.from(sections).sort(), [...SECTION_ORDER].sort());
+
+    const gnews = parsed.find((f) => f.name === 'Bolsa de Santiago / IPSA');
+    assert.ok(gnews?.url.includes('&hl=es-419&gl=CL&ceid=CL:es-419'));
+
+    const malicious = `<?xml version="1.0" encoding="UTF-8"?>
+      <opml version="2.0">
+        <body>
+          <outline text="Tecnología e IA">
+            <outline type="rss" text="Malicioso" xmlUrl="javascript:alert(1)" />
+            <outline type="rss" text="Seguro" xmlUrl="https://ejemplo.cl/feed.xml" />
+            <outline type="rss" text="Duplicado" xmlUrl="https://ejemplo.cl/feed.xml/" />
+          </outline>
+        </body>
+      </opml>`;
+    const safeFeeds = parseOpmlFeeds(malicious);
+    assert.equal(safeFeeds.length, 1);
+    assert.equal(safeFeeds[0].url, 'https://ejemplo.cl/feed.xml');
+    assert.equal(safeFeeds[0].section, 'tecnologia');
+  });
+
+  it('busca en ediciones y guardados con searchAll y evita citas duplicadas en appendHighlightToSaved', () => {
+    const db = new RadarDB(':memory:');
+    try {
+      const ed1 = db.createCollectedEdition(
+        [
+          {
+            canonicalUrl: 'https://ejemplo.cl/nota-cobre',
+            url: 'https://ejemplo.cl/nota-cobre',
+            title: 'El precio del cobre 100% en alza',
+            rawSnippet: 'Demanda asiática impulsa el metal rojo.',
+            imageUrl: null,
+            section: 'economia',
+            mediaType: 'article',
+            videoId: null,
+            sources: [{ feedId: 'df', label: 'DF', url: 'https://df.cl', section: 'economia' }],
+            ruleScore: 8.2,
+            matchedInterests: ['cobre'],
+            matchedMuted: [],
+          },
+        ],
+        'Edición antigua',
+      );
+      const ed2 = db.createCollectedEdition(
+        [
+          {
+            canonicalUrl: 'https://ejemplo.cl/nota-cobre',
+            url: 'https://ejemplo.cl/nota-cobre',
+            title: 'El precio del cobre 100% en alza',
+            rawSnippet: 'Actualización más reciente.',
+            imageUrl: null,
+            section: 'economia',
+            mediaType: 'article',
+            videoId: null,
+            sources: [{ feedId: 'df', label: 'DF', url: 'https://df.cl', section: 'economia' }],
+            ruleScore: 9.0,
+            matchedInterests: ['cobre'],
+            matchedMuted: [],
+          },
+        ],
+        'Edición reciente',
+      );
+      assert.ok(ed1.id !== ed2.id);
+
+      assert.deepEqual(db.searchAll('a'), { query: 'a', items: [], saved: [] });
+
+      const first = db.appendHighlightToSaved({
+        section: 'economia',
+        title: 'Informe sobre cobre',
+        url: 'https://ejemplo.cl/nota-cobre',
+        summarySimpleEs: 'Resumen breve del cobre.',
+        quote: 'Primera   cita   destacada del artículo.',
+      });
+      assert.equal(first.notes, '> "Primera cita destacada del artículo."');
+
+      const dup = db.appendHighlightToSaved({
+        section: 'economia',
+        title: 'Informe sobre cobre',
+        url: 'https://ejemplo.cl/nota-cobre',
+        quote: 'Primera cita destacada del artículo.',
+      });
+      assert.equal(dup.notes, '> "Primera cita destacada del artículo."');
+
+      const second = db.appendHighlightToSaved({
+        section: 'economia',
+        title: 'Informe sobre cobre',
+        url: 'https://ejemplo.cl/nota-cobre',
+        quote: 'Segunda cita clave para revisar después.',
+      });
+      assert.equal(
+        second.notes,
+        '> "Primera cita destacada del artículo."\n\n> "Segunda cita clave para revisar después."',
+      );
+
+      const results = db.searchAll('cobre');
+      assert.equal(results.items.length, 1);
+      assert.equal(results.items[0].editionTitle, 'Edición reciente');
+      assert.equal(results.saved.length, 1);
+      assert.equal(results.saved[0].title, 'Informe sobre cobre');
+
+      // Verifica escape de % en LIKE
+      const literal = db.searchAll('100%');
+      assert.equal(literal.items.length, 1);
+      assert.equal(db.searchAll('100_').items.length, 0);
     } finally {
       db.close();
     }

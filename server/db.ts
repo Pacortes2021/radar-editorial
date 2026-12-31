@@ -9,6 +9,8 @@ import type {
   CleanArticle,
   CuratedEditionInput,
   EditionMode,
+  GlobalSearchItem,
+  GlobalSearchResponse,
   MediaType,
   MergedCandidate,
   RadarEdition,
@@ -533,6 +535,96 @@ export class RadarDB {
     return Number(res.changes) > 0;
   }
 
+  public searchAll(query: string, limit = 25): GlobalSearchResponse {
+    const trimmed = query.trim();
+    if (trimmed.length < 2) {
+      return { query: trimmed, items: [], saved: [] };
+    }
+
+    const safeLimit = Math.max(1, Math.floor(limit));
+    const pattern = `%${escapeLikePattern(trimmed)}%`;
+
+    const itemRows = this.db
+      .prepare(`
+        SELECT i.*, e.title AS edition_title, e.date_key AS edition_date_key
+        FROM items i
+        JOIN editions e ON e.id = i.edition_id
+        WHERE (
+          lower(i.title) LIKE lower(?) ESCAPE '\\'
+          OR lower(COALESCE(i.title_es, '')) LIKE lower(?) ESCAPE '\\'
+          OR lower(COALESCE(i.summary_simple_es, '')) LIKE lower(?) ESCAPE '\\'
+          OR lower(i.raw_snippet) LIKE lower(?) ESCAPE '\\'
+          OR lower(i.tags_json) LIKE lower(?) ESCAPE '\\'
+        )
+        ORDER BY e.created_at DESC, i.final_score DESC
+        LIMIT ?
+      `)
+      .all(pattern, pattern, pattern, pattern, pattern, Math.max(safeLimit * 10, 250)) as Array<
+      Record<string, unknown>
+    >;
+
+    const seen = new Set<string>();
+    const items: GlobalSearchItem[] = [];
+    for (const row of itemRows) {
+      const canon = String(row.canonical_url);
+      if (seen.has(canon)) continue;
+      seen.add(canon);
+      items.push({
+        ...this.mapItem(row),
+        editionTitle: String(row.edition_title ?? ''),
+        editionDateKey: String(row.edition_date_key ?? ''),
+      });
+      if (items.length >= safeLimit) break;
+    }
+
+    const savedRows = this.db
+      .prepare(`
+        SELECT * FROM saved_articles
+        WHERE (
+          lower(title) LIKE lower(?) ESCAPE '\\'
+          OR lower(summary_simple_es) LIKE lower(?) ESCAPE '\\'
+          OR lower(notes) LIKE lower(?) ESCAPE '\\'
+        )
+        ORDER BY updated_at DESC
+        LIMIT 20
+      `)
+      .all(pattern, pattern, pattern) as Array<Record<string, unknown>>;
+
+    return {
+      query: trimmed,
+      items,
+      saved: savedRows.map((row) => this.mapSaved(row)),
+    };
+  }
+
+  public appendHighlightToSaved(input: {
+    itemId?: string | null;
+    section?: SectionId;
+    title: string;
+    url: string;
+    imageUrl?: string | null;
+    summarySimpleEs?: string;
+    quote: string;
+  }): SavedArticle {
+    const cleanQuote = input.quote.replace(/\s+/g, ' ').trim().slice(0, 360);
+    const existing = this.addSaved({
+      itemId: input.itemId ?? null,
+      section: input.section ?? 'actualidad',
+      title: input.title,
+      url: input.url,
+      imageUrl: input.imageUrl ?? null,
+      summarySimpleEs: input.summarySimpleEs ?? '',
+    });
+
+    if (!cleanQuote || existing.notes.includes(cleanQuote)) {
+      return existing;
+    }
+
+    const quoteLine = `> "${cleanQuote}"`;
+    const nextNotes = existing.notes.trim() ? `${existing.notes.trim()}\n\n${quoteLine}` : quoteLine;
+    return this.updateSaved(existing.id, { notes: nextNotes }) ?? existing;
+  }
+
   public exportSavedMarkdown(): string {
     const articles = this.listSaved();
     const lines: string[] = [
@@ -581,6 +673,10 @@ export function formatSpanishDate(dateKey: string): string {
     month: 'long',
     year: 'numeric',
   });
+}
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
 }
 
 function safeParseJson<T>(raw: string, fallback: T): T {

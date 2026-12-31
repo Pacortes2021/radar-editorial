@@ -66,6 +66,12 @@ export function SavedList({ saved, onUpdate, onDelete }: SavedListProps) {
           {visible.map((article) => {
             const meta = SECTION_META[article.section] ?? SECTION_META.actualidad;
             const noteValue = editingNotes[article.id] ?? article.notes;
+            const savedQuotes = noteValue
+              .split('\n')
+              .map((line) => line.trimStart())
+              .filter((line) => line.startsWith('> '))
+              .map((line) => line.slice(2).trim())
+              .filter(Boolean);
             return (
               <article
                 key={article.id}
@@ -114,6 +120,16 @@ export function SavedList({ saved, onUpdate, onDelete }: SavedListProps) {
                   </div>
                 </div>
 
+                {savedQuotes.length > 0 && (
+                  <div className="space-y-2" aria-label="Frases subrayadas">
+                    {savedQuotes.map((quote, idx) => (
+                      <blockquote key={`${article.id}-quote-${idx}`} className="saved-quote">
+                        “{quote}”
+                      </blockquote>
+                    ))}
+                  </div>
+                )}
+
                 <textarea
                   value={noteValue}
                   onChange={(e) => setEditingNotes({ ...editingNotes, [article.id]: e.target.value })}
@@ -122,7 +138,7 @@ export function SavedList({ saved, onUpdate, onDelete }: SavedListProps) {
                       void onUpdate(article.id, { notes: noteValue });
                     }
                   }}
-                  rows={2}
+                  rows={savedQuotes.length > 0 ? 3 : 2}
                   placeholder="Añade una nota personal..."
                   className="w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-xs text-[var(--ink)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/30"
                 />
