@@ -27,6 +27,42 @@ function estimateReadingMinutes(text: string): number {
   return Math.max(1, Math.min(6, Math.ceil(words / 110)));
 }
 
+interface SearchIndex {
+  name: string;
+  source: string;
+  columns: string[];
+  titleColumns: string[];
+}
+
+const ITEMS_INDEX: SearchIndex = {
+  name: 'items_fts',
+  source: 'items',
+  columns: ['title', 'title_es', 'summary_simple_es', 'raw_snippet', 'tags_json'],
+  titleColumns: ['title', 'title_es'],
+};
+
+const SAVED_INDEX: SearchIndex = {
+  name: 'saved_articles_fts',
+  source: 'saved_articles',
+  columns: ['title', 'summary_simple_es', 'notes'],
+  titleColumns: ['title'],
+};
+
+const MAX_SEARCH_WORDS = 12;
+
+/** Un medio que no abrió puede haber fallado solo un momento: después de este plazo se vuelve a intentar. */
+const BLOCKED_ARTICLE_TTL_MS = 60 * 60 * 1000;
+
+/** "chile inflación" → todas las palabras, en cualquier orden y como comienzo de palabra. Null si no hay palabras. */
+function buildMatchQuery(query: string): string | null {
+  const words = query.normalize('NFC').match(/[\p{L}\p{N}]+/gu)?.slice(0, MAX_SEARCH_WORDS);
+  if (!words) return null;
+  // Una letra suelta ("S&P 500") calza con casi todo si se toma como comienzo de palabra, salvo que aún se esté escribiendo.
+  return words
+    .map((word, index) => (word.length > 1 || index === words.length - 1 ? `"${word}"*` : `"${word}"`))
+    .join(' AND ');
+}
+
 export class RadarDB {
   public readonly db: DatabaseSync;
 
@@ -35,6 +71,8 @@ export class RadarDB {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
+    // El servidor y `npm run collect` pueden escribir a la vez: esperar en vez de fallar.
+    this.db.exec('PRAGMA busy_timeout = 5000;');
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
@@ -125,6 +163,45 @@ export class RadarDB {
     }
     if (!names.has('video_id')) {
       this.db.exec('ALTER TABLE items ADD COLUMN video_id TEXT');
+    }
+
+    this.ensureSearchIndex(ITEMS_INDEX);
+    this.ensureSearchIndex(SAVED_INDEX);
+  }
+
+  /** Crea el índice de búsqueda la primera vez, con lo que ya hay guardado; los triggers lo mantienen al día. */
+  private ensureSearchIndex({ name, source, columns }: SearchIndex): void {
+    const exists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name);
+    if (exists) {
+      // El índice apunta al rowid, que en tablas con clave de texto SQLite puede renumerar (VACUUM, respaldos).
+      // Comprobarlo toma pocos milisegundos y evita resultados equivocados.
+      try {
+        this.db.exec(`INSERT INTO ${name}(${name}, rank) VALUES ('integrity-check', 1)`);
+      } catch {
+        this.db.exec(`INSERT INTO ${name}(${name}) VALUES ('rebuild')`);
+      }
+      return;
+    }
+
+    const list = columns.join(', ');
+    const values = (row: 'new' | 'old') => [`${row}.rowid`, ...columns.map((column) => `${row}.${column}`)].join(', ');
+    const add = `INSERT INTO ${name}(rowid, ${list}) VALUES (${values('new')});`;
+    const remove = `INSERT INTO ${name}(${name}, rowid, ${list}) VALUES ('delete', ${values('old')});`;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec(`
+        CREATE VIRTUAL TABLE ${name} USING fts5(
+          ${list}, content='${source}', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TRIGGER ${name}_insert AFTER INSERT ON ${source} BEGIN ${add} END;
+        CREATE TRIGGER ${name}_delete AFTER DELETE ON ${source} BEGIN ${remove} END;
+        CREATE TRIGGER ${name}_update AFTER UPDATE OF ${list} ON ${source} BEGIN ${remove} ${add} END;
+        INSERT INTO ${name}(${name}) VALUES ('rebuild');
+      `);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
     }
   }
 
@@ -379,14 +456,18 @@ export class RadarDB {
     return this.getItemById(id);
   }
 
-  public getCachedArticle(canonicalUrl: string): CleanArticle | null {
+  public getCachedArticle(canonicalUrl: string, nowMs = Date.now()): CleanArticle | null {
     const row = this.db
       .prepare('SELECT * FROM article_cache WHERE canonical_url = ?')
       .get(canonicalUrl) as Record<string, unknown> | undefined;
-    return row ? this.mapCachedArticle(row) : null;
+    if (!row) return null;
+    const article = this.mapCachedArticle(row);
+    const expired = article.blocked && !(nowMs - Date.parse(article.fetchedAt) < BLOCKED_ARTICLE_TTL_MS);
+    return expired ? null : article;
   }
 
-  public saveCachedArticle(article: CleanArticle): void {
+  /** Guarda el artículo y devuelve el que quedó: un intento fallido no reemplaza una copia que sí se pudo leer. */
+  public saveCachedArticle(article: CleanArticle): CleanArticle {
     this.db
       .prepare(`
         INSERT INTO article_cache (
@@ -404,6 +485,7 @@ export class RadarDB {
           blocked = excluded.blocked,
           blocked_reason = excluded.blocked_reason,
           fetched_at = excluded.fetched_at
+        WHERE excluded.blocked = 0 OR article_cache.blocked = 1
       `)
       .run(
         article.canonicalUrl,
@@ -418,6 +500,7 @@ export class RadarDB {
         article.blockedReason,
         article.fetchedAt,
       );
+    return this.getCachedArticle(article.canonicalUrl) ?? article;
   }
 
   public listEditions(limit = 30): RadarEdition[] {
@@ -543,27 +626,26 @@ export class RadarDB {
       return { query: trimmed, items: [], saved: [] };
     }
 
-    const safeLimit = Math.max(1, Math.floor(limit));
-    const pattern = `%${escapeLikePattern(trimmed)}%`;
+    const match = buildMatchQuery(trimmed);
+    if (!match) {
+      return { query: trimmed, items: [], saved: [] };
+    }
+    const inTitle = ({ titleColumns }: SearchIndex) => `{${titleColumns.join(' ')}} : (${match})`;
 
+    // Primero las que llevan todas las palabras en el título y, dentro de cada grupo, las más recientes.
+    const safeLimit = Math.max(1, Math.floor(limit));
     const itemRows = this.db
       .prepare(`
         SELECT i.*, e.title AS edition_title, e.date_key AS edition_date_key
         FROM items i
         JOIN editions e ON e.id = i.edition_id
-        WHERE (
-          lower(i.title) LIKE lower(?) ESCAPE '\\'
-          OR lower(COALESCE(i.title_es, '')) LIKE lower(?) ESCAPE '\\'
-          OR lower(COALESCE(i.summary_simple_es, '')) LIKE lower(?) ESCAPE '\\'
-          OR lower(i.raw_snippet) LIKE lower(?) ESCAPE '\\'
-          OR lower(i.tags_json) LIKE lower(?) ESCAPE '\\'
-        )
-        ORDER BY e.created_at DESC, i.final_score DESC
-        LIMIT ?
+        WHERE i.rowid IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)
+        ORDER BY
+          i.rowid IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?) DESC,
+          e.created_at DESC,
+          i.final_score DESC
       `)
-      .all(pattern, pattern, pattern, pattern, pattern, Math.max(safeLimit * 10, 250)) as Array<
-      Record<string, unknown>
-    >;
+      .iterate(match, inTitle(ITEMS_INDEX)) as Iterable<Record<string, unknown>>;
 
     const seen = new Set<string>();
     const items: GlobalSearchItem[] = [];
@@ -582,15 +664,13 @@ export class RadarDB {
     const savedRows = this.db
       .prepare(`
         SELECT * FROM saved_articles
-        WHERE (
-          lower(title) LIKE lower(?) ESCAPE '\\'
-          OR lower(summary_simple_es) LIKE lower(?) ESCAPE '\\'
-          OR lower(notes) LIKE lower(?) ESCAPE '\\'
-        )
-        ORDER BY updated_at DESC
+        WHERE rowid IN (SELECT rowid FROM saved_articles_fts WHERE saved_articles_fts MATCH ?)
+        ORDER BY
+          rowid IN (SELECT rowid FROM saved_articles_fts WHERE saved_articles_fts MATCH ?) DESC,
+          updated_at DESC
         LIMIT 20
       `)
-      .all(pattern, pattern, pattern) as Array<Record<string, unknown>>;
+      .all(match, inTitle(SAVED_INDEX)) as Array<Record<string, unknown>>;
 
     return {
       query: trimmed,
@@ -675,10 +755,6 @@ export function formatSpanishDate(dateKey: string): string {
     month: 'long',
     year: 'numeric',
   });
-}
-
-function escapeLikePattern(value: string): string {
-  return value.replace(/[\\%_]/g, '\\$&');
 }
 
 function safeParseJson<T>(raw: string, fallback: T): T {

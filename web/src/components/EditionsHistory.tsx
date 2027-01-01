@@ -13,7 +13,7 @@ export function EditionsHistory({ editions, activeId, onSelect }: EditionsHistor
       <div>
         <h2 className="font-editorial text-3xl text-[var(--ink)]">Historial de ediciones</h2>
         <p className="text-sm text-[var(--ink-soft)]">
-          Consulta las ediciones anteriores guardadas localmente en tu computador.
+          Vuelve a leer cualquier edición anterior. Están guardadas en tu computador.
         </p>
       </div>
 
@@ -42,16 +42,17 @@ export function EditionsHistory({ editions, activeId, onSelect }: EditionsHistor
                     {ed.mode === 'antigravity' ? (
                       <span className="inline-flex items-center gap-1 rounded-full bg-[var(--ok-soft)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--ok)]">
                         <Sparkles className="h-3 w-3" />
-                        <span>Curado ({ed.curatedCount ?? 0} resúmenes)</span>
+                        <span>Con resúmenes</span>
                       </span>
                     ) : (
                       <span className="rounded-full bg-[var(--paper-muted)] px-2.5 py-0.5 text-[11px] font-semibold text-[var(--ink-soft)]">
-                        Sin curar
+                        Solo titulares
                       </span>
                     )}
                   </div>
                   <p className="text-xs text-[var(--ink-soft)]">
-                    {ed.itemCount ?? 0} noticias · {ed.dateKey}
+                    {ed.itemCount ?? 0} noticias
+                    {(ed.curatedCount ?? 0) > 0 && ` · ${ed.curatedCount} resumidas en simple`}
                   </p>
                 </div>
 

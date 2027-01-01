@@ -168,3 +168,10 @@ export function getTradingSession(exchange: ExchangeId, dateKey: string): Tradin
   const isHalfDay = halfDays.has(dateKey);
   return { open: OPEN, close: isHalfDay ? HALF_DAY_CLOSE : CLOSE, isHalfDay };
 }
+
+/** Próximo día con operaciones después de una fecha local (YYYY-MM-DD). */
+export function nextTradingDay(exchange: ExchangeId, dateKey: string): string {
+  let date = addDays(new Date(`${dateKey}T00:00:00Z`), 1);
+  while (!getTradingSession(exchange, toKey(date))) date = addDays(date, 1);
+  return toKey(date);
+}

@@ -1,5 +1,6 @@
 import { XMLParser } from 'fast-xml-parser';
 import type { CollectorFeedStatus, FeedConfig, RawCollectedItem } from '../../shared/types.js';
+import { safeFetch, type SafeFetchOptions } from '../safe-fetch.js';
 
 const parser = new XMLParser({
   ignoreAttributes: false,
@@ -46,11 +47,11 @@ export function decodeHtmlEntities(input: string): string {
   return input
     .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
       const cp = parseInt(hex, 16);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
     })
     .replace(/&#(\d+);/g, (_, dec) => {
       const cp = parseInt(dec, 10);
-      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : '';
     })
     .replace(/&([a-zA-Z]+);/g, (full, name) => NAMED_ENTITIES[name] ?? full);
 }
@@ -62,12 +63,13 @@ export function cleanText(raw: unknown): string {
     }
     return '';
   }
-  const withoutCdata = raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1');
+  // Cada expresión avanza sin volver atrás: con etiquetas sin cerrar, una fuente de 3 MB detenía la app por minutos.
+  const withoutCdata = raw.replace(/<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g, '$1');
   const decodedOnce = decodeHtmlEntities(withoutCdata);
   const stripped = decodedOnce
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ');
+    .replace(/<script[\s\S]*?(?:<\/script>|$)/gi, ' ')
+    .replace(/<style[\s\S]*?(?:<\/style>|$)/gi, ' ')
+    .replace(/<[^<>]+>/g, ' ');
   return decodeHtmlEntities(stripped).replace(/\s+/g, ' ').trim();
 }
 
@@ -151,7 +153,7 @@ export function extractImageUrl(entry: Record<string, unknown>, rawHtml = ''): s
   }
 
   const decodedHtml = decodeHtmlEntities(rawHtml);
-  const imgMatches = decodedHtml.matchAll(/<img[^>]+src=["']([^"']+)["'][^>]*>/gi);
+  const imgMatches = decodedHtml.matchAll(/<img[^<>]+src=["']([^"']+)["'][^<>]*>/gi);
   for (const match of imgMatches) {
     const src = decodeHtmlEntities(match[1]);
     if (isUsableImageUrl(src)) return src;
@@ -224,7 +226,8 @@ export function parseFeedXml(
     | Record<string, unknown>
     | undefined;
   if (rssChannel?.item) {
-    for (const entry of asArray(rssChannel.item as Record<string, unknown>[]).slice(0, cap)) {
+    for (const entry of asArray(rssChannel.item as Record<string, unknown>[])) {
+      if (out.length >= cap) break;
       const rawTitle = cleanText(entry.title);
       const url = cleanText(entry.link);
       if (!rawTitle || !url) continue;
@@ -263,7 +266,8 @@ export function parseFeedXml(
 
   const atomFeed = parsed.feed as Record<string, unknown> | undefined;
   if (atomFeed?.entry) {
-    for (const entry of asArray(atomFeed.entry as Record<string, unknown>[]).slice(0, cap)) {
+    for (const entry of asArray(atomFeed.entry as Record<string, unknown>[])) {
+      if (out.length >= cap) break;
       const title = cleanText(entry.title);
       const url = extractAtomLink(entry.link);
       if (!title || !url) continue;
@@ -303,23 +307,27 @@ export function parseFeedXml(
   return out;
 }
 
+/** Una fuente cortada por tamaño queda con la última noticia a medias, y el lector de XML rechazaría todo. */
+function dropIncompleteEntry(xml: string): string {
+  const end = Math.max(xml.lastIndexOf('</item>') + '</item>'.length, xml.lastIndexOf('</entry>') + '</entry>'.length);
+  return xml.slice(0, end);
+}
+
 export async function collectSingleFeed(
   feed: FeedConfig,
   maxItemsPerFeed = 10,
+  options: SafeFetchOptions = {},
 ): Promise<{ items: RawCollectedItem[]; status: CollectorFeedStatus }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
   try {
-    const res = await fetch(feed.url, {
-      signal: controller.signal,
+    const res = await safeFetch(feed.url, {
       headers: {
         'User-Agent': 'Mozilla/5.0 (compatible; RadarEditorial/2.0)',
         Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
       },
+      ...options,
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const xml = await res.text();
-    const out = parseFeedXml(xml, feed, maxItemsPerFeed);
+    const out = parseFeedXml(res.truncated ? dropIncompleteEntry(res.text) : res.text, feed, maxItemsPerFeed);
     return {
       items: out,
       status: { feedId: feed.id, name: feed.name, section: feed.section, ok: true, count: out.length },
@@ -336,7 +344,5 @@ export async function collectSingleFeed(
         error: err instanceof Error ? err.message : String(err),
       },
     };
-  } finally {
-    clearTimeout(timer);
   }
 }

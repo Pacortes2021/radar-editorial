@@ -6,6 +6,14 @@ import type {
   SourceBadge,
   UserProfile,
 } from '../shared/types.js';
+import {
+  buildCompanyPattern,
+  contradicts,
+  eventSimilarity,
+  readHeadline,
+  sameOutletSimilarity,
+  type HeadlineFacts,
+} from './clustering.js';
 
 const TRACKING_PARAMS = [
   'utm_source',
@@ -108,41 +116,6 @@ export function canonicalizeUrl(inputUrl: string): string {
   }
 }
 
-const STOP_WORDS = new Set([
-  'el', 'la', 'los', 'las', 'un', 'una', 'unos', 'unas', 'de', 'del', 'al', 'en', 'con', 'por', 'para',
-  'que', 'como', 'sobre', 'entre', 'desde', 'hasta', 'esta', 'este', 'estos', 'estas', 'ese', 'esa',
-  'sin', 'mas', 'pero', 'sus', 'su', 'son', 'fue', 'ser', 'hay', 'todo', 'todos', 'puede',
-  'the', 'a', 'an', 'and', 'or', 'for', 'of', 'to', 'in', 'on', 'with',
-]);
-
-export function tokenizeTitle(title: string): Set<string> {
-  const clean = normalizeText(title).replace(/[^a-z0-9]+/g, ' ').trim();
-  return new Set(clean.split(/\s+/).filter((token) => token.length >= 3 && !STOP_WORDS.has(token)));
-}
-
-export function intersectionSize(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 || b.size === 0) return 0;
-  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
-  let intersection = 0;
-  for (const token of small) {
-    if (large.has(token)) intersection += 1;
-  }
-  return intersection;
-}
-
-export function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
-  if (a.size === 0 || b.size === 0) return 0;
-  const intersection = intersectionSize(a, b);
-  const union = a.size + b.size - intersection;
-  return union === 0 ? 0 : intersection / union;
-}
-
-export function overlapCoefficient(a: Set<string>, b: Set<string>): number {
-  const minSize = Math.min(a.size, b.size);
-  if (minSize === 0) return 0;
-  return intersectionSize(a, b) / minSize;
-}
-
 function isWithinHoursWindow(a?: string, b?: string, maxHours = 48): boolean {
   if (!a || !b) return true;
   const msA = Date.parse(a);
@@ -171,43 +144,83 @@ function mergeSnippet(existing: string, incoming: string): string {
   return b.length > a.length && b.length <= 420 ? b : a;
 }
 
+interface GroupHeadline {
+  outlet: string;
+  host: string | null;
+  facts: HeadlineFacts;
+}
+
+interface NewsGroup {
+  canonicalUrl: string;
+  canonicalUrls: Set<string>;
+  headlines: GroupHeadline[];
+  url: string;
+  title: string;
+  rawSnippet: string;
+  imageUrl: string | null;
+  section: SectionId;
+  sources: SourceBadge[];
+  mediaType: MediaType;
+  videoId: string | null;
+  publishedAt?: string;
+}
+
+/** "El País Chile" y "El País Economía" son el mismo medio; los enlaces de Google News no dicen cuál es. */
+function outletHost(canonicalUrl: string): string | null {
+  const host = canonicalUrl.match(/^https?:\/\/([^/?]+)/)?.[1] ?? null;
+  return host === 'news.google.com' ? null : host;
+}
+
+function similarityToGroup(group: GroupHeadline[], candidate: GroupHeadline): number {
+  const sameOutlet = group.filter(
+    (h) => h.outlet === candidate.outlet || (h.host !== null && h.host === candidate.host),
+  );
+  if (sameOutlet.length > 0) {
+    return Math.max(...sameOutlet.map((h) => sameOutletSimilarity(h.facts, candidate.facts)));
+  }
+  if (group.some((h) => contradicts(h.facts, candidate.facts))) return 0;
+  // Se compara con el titular que se muestra: encadenar parecidos terminaría uniendo noticias distintas.
+  return eventSimilarity(group[0].facts, candidate.facts);
+}
+
 export function deduplicateAndScore(
   rawItems: RawCollectedItem[],
   profile: UserProfile,
   nowMs = Date.now(),
 ): MergedCandidate[] {
-  const groups: Array<{
-    canonicalUrl: string;
-    url: string;
-    title: string;
-    tokens: Set<string>;
-    rawSnippet: string;
-    imageUrl: string | null;
-    section: SectionId;
-    sources: SourceBadge[];
-    mediaType: MediaType;
-    videoId: string | null;
-    publishedAt?: string;
-  }> = [];
+  const groups: NewsGroup[] = [];
+  const companyPattern = buildCompanyPattern(
+    (profile.watchlist ?? []).filter((w) => w.group !== 'indices').map((w) => w.label),
+  );
 
   for (const item of rawItems) {
     if (!item.url || !item.title) continue;
     const canonicalUrl = canonicalizeUrl(item.url);
-    const tokens = tokenizeTitle(item.title);
+    const headline: GroupHeadline = {
+      outlet: item.source.label.toLowerCase(),
+      host: outletHost(canonicalUrl),
+      facts: readHeadline(item.title, companyPattern),
+    };
 
     const sourceWithTitle: SourceBadge = { ...item.source, articleTitle: item.title.trim() };
 
-    let match = groups.find((g) => g.canonicalUrl === canonicalUrl);
-    if (!match && tokens.size >= 3 && item.mediaType === 'article') {
-      match = groups.find((g) => {
-        if (g.mediaType !== 'article' || g.section !== item.section) return false;
-        if (!isWithinHoursWindow(g.publishedAt, item.publishedAt, 48)) return false;
-        if (jaccardSimilarity(g.tokens, tokens) >= 0.45) return true;
-        return intersectionSize(g.tokens, tokens) >= 3 && overlapCoefficient(g.tokens, tokens) >= 0.62;
-      });
+    let match = groups.find((g) => g.canonicalUrls.has(canonicalUrl));
+    if (!match && item.mediaType === 'article') {
+      let best = 0;
+      for (const g of groups) {
+        if (g.mediaType !== 'article' || g.section !== item.section) continue;
+        if (!isWithinHoursWindow(g.publishedAt, item.publishedAt, 48)) continue;
+        const similarity = similarityToGroup(g.headlines, headline);
+        if (similarity > best) {
+          best = similarity;
+          match = g;
+        }
+      }
     }
 
     if (match) {
+      match.canonicalUrls.add(canonicalUrl);
+      match.headlines.push(headline);
       const hasOutlet = match.sources.some(
         (s) => s.label.toLowerCase() === item.source.label.toLowerCase(),
       );
@@ -222,9 +235,10 @@ export function deduplicateAndScore(
     } else {
       groups.push({
         canonicalUrl,
+        canonicalUrls: new Set([canonicalUrl]),
+        headlines: [headline],
         url: item.url,
         title: item.title.trim(),
-        tokens,
         rawSnippet: item.snippet.trim().slice(0, 420),
         imageUrl: item.imageUrl,
         section: item.section,

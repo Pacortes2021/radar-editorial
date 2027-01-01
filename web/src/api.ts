@@ -3,6 +3,8 @@ import type {
   CollectorFeedStatus,
   ExchangeStatus,
   GlobalSearchResponse,
+  MarketHistory,
+  MarketHistoryRange,
   MarketQuote,
   MarketSymbolGroup,
   NetworkInfo,
@@ -42,9 +44,10 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify({ isRead }),
     }),
-  getCleanArticle: (id: string, refresh = false) =>
+  getCleanArticle: (id: string, refresh = false, signal?: AbortSignal) =>
     request<{ article: CleanArticle }>(
       `/api/items/${encodeURIComponent(id)}/article${refresh ? '?refresh=1' : ''}`,
+      { signal },
     ),
   getMarkets: (refresh = false) =>
     request<{ quotes: MarketQuote[]; exchanges: ExchangeStatus[]; updatedAt: string; cached: boolean }>(
@@ -59,6 +62,8 @@ export const api = {
     request<{ profile: UserProfile }>(`/api/markets/watchlist/${encodeURIComponent(symbol)}`, {
       method: 'DELETE',
     }),
+  getMarketHistory: (symbol: string, range: MarketHistoryRange) =>
+    request<MarketHistory>(`/api/markets/${encodeURIComponent(symbol)}/history?range=${range}`),
   getTickerNews: (symbol: string) =>
     request<{ symbol: string; label: string; headlines: TickerHeadline[] }>(
       `/api/markets/ticker-news/${encodeURIComponent(symbol)}`,

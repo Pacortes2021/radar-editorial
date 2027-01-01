@@ -1,3 +1,5 @@
+import { safeFetch } from './safe-fetch.js';
+
 export interface ResolvedYoutubeChannel {
   channelId: string;
   name: string;
@@ -41,46 +43,38 @@ export async function resolveYoutubeChannel(rawInput: string): Promise<ResolvedY
     throw new Error('Ingresa un enlace válido de youtube.com o un @usuario (ej: @DotCSV).');
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
-  try {
-    const res = await fetch(parsed.toString(), {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
-        'Accept-Language': 'es-CL,es;q=0.9,en;q=0.8',
-      },
-    });
-    if (!res.ok) throw new Error(`No se encontró el canal en YouTube (HTTP ${res.status}).`);
-    const html = await res.text();
+  const res = await safeFetch(parsed.toString(), {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36',
+      'Accept-Language': 'es-CL,es;q=0.9,en;q=0.8',
+    },
+  });
+  if (!res.ok) throw new Error(`No se encontró el canal en YouTube (HTTP ${res.status}).`);
+  const html = res.text;
 
-    const idMatch =
-      html.match(/https:\/\/www\.youtube\.com\/feeds\/videos\.xml\?channel_id=(UC[a-zA-Z0-9_-]{20,})/) ||
-      html.match(/"externalId":"(UC[a-zA-Z0-9_-]{20,})"/) ||
-      html.match(/"channelId":"(UC[a-zA-Z0-9_-]{20,})"/);
+  const idMatch =
+    html.match(/https:\/\/www\.youtube\.com\/feeds\/videos\.xml\?channel_id=(UC[a-zA-Z0-9_-]{20,})/) ||
+    html.match(/"externalId":"(UC[a-zA-Z0-9_-]{20,})"/) ||
+    html.match(/"channelId":"(UC[a-zA-Z0-9_-]{20,})"/);
 
-    if (!idMatch) {
-      throw new Error('No pudimos encontrar el identificador de ese canal. Prueba con el enlace completo o @usuario.');
-    }
-    const channelId = idMatch[1];
-    const titleMatch = html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i);
-    const name = titleMatch?.[1]?.trim() || (await fetchFeedTitle(feedUrlFromId(channelId)));
-    return {
-      channelId,
-      name,
-      feedUrl: feedUrlFromId(channelId),
-    };
-  } finally {
-    clearTimeout(timer);
+  if (!idMatch) {
+    throw new Error('No pudimos encontrar el identificador de ese canal. Prueba con el enlace completo o @usuario.');
   }
+  const channelId = idMatch[1];
+  const titleMatch = html.match(/<meta\s+property="og:title"\s+content="([^"]+)"/i);
+  const name = titleMatch?.[1]?.trim() || (await fetchFeedTitle(feedUrlFromId(channelId)));
+  return {
+    channelId,
+    name,
+    feedUrl: feedUrlFromId(channelId),
+  };
 }
 
 async function fetchFeedTitle(feedUrl: string): Promise<string> {
   try {
-    const res = await fetch(feedUrl, { headers: { 'User-Agent': 'RadarEditorial/2.0' } });
+    const res = await safeFetch(feedUrl, { headers: { 'User-Agent': 'RadarEditorial/2.0' } });
     if (!res.ok) return 'Canal de YouTube';
-    const xml = await res.text();
-    const m = xml.match(/<feed[\s\S]*?<title>([^<]+)<\/title>/i);
+    const m = res.text.match(/<feed[\s\S]*?<title>([^<]+)<\/title>/i);
     return m?.[1]?.trim() || 'Canal de YouTube';
   } catch {
     return 'Canal de YouTube';

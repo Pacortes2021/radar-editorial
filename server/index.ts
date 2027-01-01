@@ -7,18 +7,20 @@ import { createAccessGuard, loadOrCreateAccessKey } from './access.js';
 import { collectAllFeeds } from './collectors/index.js';
 import { ensureRuntimeDirs, RadarDB } from './db.js';
 import {
+  fetchMarketHistory,
   fetchMarketQuotes,
   fetchTickerHeadlines,
   invalidateMarketCache,
+  isHistoryRange,
   lookupAndValidateTicker,
 } from './markets.js';
 import { PROJECT_ROOT, SAVED_EXPORT_PATH, WEB_DIST_DIR } from './paths.js';
 import { exportProfileToOpml, parseOpmlFeeds } from './opml.js';
-import { buildGoogleNewsTopicUrl, loadProfile, saveProfile } from './profile.js';
-import { fetchCleanArticle } from './reader.js';
+import { buildGoogleNewsTopicUrl, DEFAULT_PROFILE, loadProfile, saveProfile } from './profile.js';
+import { ArticleUnreachableError, fetchCleanArticle } from './reader.js';
 import { deduplicateAndScore } from './scoring.js';
 import { resolveYoutubeChannel } from './youtube.js';
-import type { MarketSymbolGroup, SavedStatus, SectionId, UserProfile } from '../shared/types.js';
+import type { CleanArticle, MarketSymbolGroup, SavedStatus, SectionId, UserProfile } from '../shared/types.js';
 
 ensureRuntimeDirs();
 const db = new RadarDB();
@@ -100,13 +102,23 @@ app.get('/api/items/:id/article', async (req, res) => {
       }
     }
 
-    const fetched = await fetchCleanArticle(item.url);
-    fetched.canonicalUrl = item.canonicalUrl;
-    db.saveCachedArticle(fetched);
-    if (fetched.imageUrl && !item.imageUrl) {
-      db.updateItemImage(item.id, fetched.imageUrl);
+    let article: CleanArticle;
+    try {
+      article = db.saveCachedArticle({ ...(await fetchCleanArticle(item.url)), canonicalUrl: item.canonicalUrl });
+    } catch (err) {
+      const kept = db.getCachedArticle(item.canonicalUrl);
+      if (kept && !kept.blocked) {
+        res.json({ article: kept });
+        return;
+      }
+      if (!(err instanceof ArticleUnreachableError)) throw err;
+      res.status(502).json({ error: err.message });
+      return;
     }
-    res.json({ article: fetched });
+    if (article.imageUrl && !item.imageUrl) {
+      db.updateItemImage(item.id, article.imageUrl);
+    }
+    res.json({ article });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'No se pudo cargar el artículo' });
   }
@@ -130,11 +142,14 @@ app.post('/api/markets/watchlist', async (req, res) => {
     const preferredGroup = req.body?.group as MarketSymbolGroup | undefined;
     const { entry, quote } = await lookupAndValidateTicker(rawSymbol, preferredGroup);
     const profile = loadProfile();
-    if (!profile.watchlist.some((w) => w.symbol.toUpperCase() === entry.symbol.toUpperCase())) {
-      profile.watchlist.push(entry);
-      saveProfile(profile);
-      invalidateMarketCache();
+    const existing = profile.watchlist.find((w) => w.symbol.toUpperCase() === entry.symbol.toUpperCase());
+    if (existing) {
+      res.status(409).json({ error: `${existing.label} (${existing.symbol}) ya está en tu lista.` });
+      return;
     }
+    profile.watchlist.push(entry);
+    saveProfile(profile);
+    invalidateMarketCache();
     res.status(201).json({ profile, entry, quote });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'No se pudo agregar la acción' });
@@ -163,6 +178,26 @@ app.get('/api/markets/ticker-news/:symbol', async (req, res) => {
     res.json({ symbol: found.symbol, label: found.label, headlines });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'No se pudieron obtener noticias del ticker' });
+  }
+});
+
+app.get('/api/markets/:symbol/history', async (req, res) => {
+  const range = req.query.range ?? '1m';
+  if (!isHistoryRange(range)) {
+    res.status(400).json({ error: 'Período inválido. Usa 1w, 1m, 6m o 1y.' });
+    return;
+  }
+  const sym = req.params.symbol.toUpperCase();
+  const allowed = [...loadProfile().watchlist, ...DEFAULT_PROFILE.watchlist.filter((w) => w.group === 'indices')];
+  const found = allowed.find((w) => w.symbol.toUpperCase() === sym);
+  if (!found) {
+    res.status(404).json({ error: 'Esa acción no está en tu lista.' });
+    return;
+  }
+  try {
+    res.json(await fetchMarketHistory(found.symbol, range));
+  } catch (err) {
+    res.status(502).json({ error: err instanceof Error ? err.message : 'No se pudo cargar la historia de precios' });
   }
 });
 
@@ -424,14 +459,22 @@ app.get('/api/antigravity-prompt', (_req, res) => {
     skillPath: path.join(PROJECT_ROOT, '.agents', 'skills', 'radar-editorial', 'SKILL.md'),
     prompt,
     steps: [
-      'Todo funciona directo aquí en Antigravity (Neon, Helium o el modelo que elijas), sin claves API externas ni Ollama.',
-      'Copia el mensaje de abajo cuando quieras una nueva edición curada, incluyendo traducción de reportes de ganancias de Wall Street.',
-      'En la sección Bolsa tienes cotizaciones en vivo de NY, IPSA Santiago, Dólar, Cobre y noticias filtradas por acción.',
+      'Copia el mensaje de abajo.',
+      'Pégalo en Antigravity, con el modelo que prefieras.',
+      'Cuando termine, vuelve aquí y recarga: tu portada tendrá las 6 claves del día y resúmenes en palabras simples.',
     ],
   });
 });
 
 if (fs.existsSync(WEB_DIST_DIR)) {
+  app.use(
+    '/assets',
+    express.static(path.join(WEB_DIST_DIR, 'assets'), { immutable: true, maxAge: '1y' }),
+    // Sin esto, pedir un archivo de una versión anterior devolvía la portada en HTML y la app quedaba en blanco.
+    (_req, res) => {
+      res.status(404).type('text/plain').send('Archivo no encontrado');
+    },
+  );
   app.use(express.static(WEB_DIST_DIR));
   app.get('*', (req, res) => {
     if (req.path.startsWith('/api/')) {

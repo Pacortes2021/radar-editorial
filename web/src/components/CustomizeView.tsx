@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
-import { Check, Download, Loader2, Play, Plus, Radio, Trash2, Upload, X } from 'lucide-react';
-import type { SectionId, UserProfile } from '../../../shared/types';
+import { AlertCircle, Check, ChevronDown, Download, Loader2, Play, Plus, Radio, Trash2, Upload, X } from 'lucide-react';
+import type { FeedConfig, SectionId, UserProfile } from '../../../shared/types';
 import { SECTION_LIST, SECTION_META } from '../lib/sections';
 
 interface CustomizeViewProps {
@@ -12,6 +12,19 @@ interface CustomizeViewProps {
   onImportOpml: (xml: string) => Promise<void>;
 }
 
+type SaveState = 'idle' | 'saving' | 'saved' | 'error';
+
+const AUTOSAVE_DELAY_MS = 600;
+const UNDO_MS = 8000;
+const STORIES_OPTIONS = [2, 3, 4, 5, 6];
+
+function weightLabel(weight: number): string {
+  if (weight < 0.9) return 'Poco';
+  if (weight < 1.2) return 'Normal';
+  if (weight < 1.6) return 'Más';
+  return 'Mucho';
+}
+
 export function CustomizeView({
   profile,
   onSave,
@@ -19,7 +32,15 @@ export function CustomizeView({
   onAddYoutube,
   onImportOpml,
 }: CustomizeViewProps) {
-  const [draft, setDraft] = useState<UserProfile>(() => structuredClone(profile));
+  const [draft, setDraftState] = useState<UserProfile>(() => structuredClone(profile));
+  const [saveState, setSaveState] = useState<SaveState>('idle');
+  const [removedFeed, setRemovedFeed] = useState<{ feed: FeedConfig; index: number } | null>(null);
+  const draftRef = useRef(draft);
+  const pendingRef = useRef(false);
+  const timerRef = useRef<number | null>(null);
+  const savingRef = useRef<Promise<void>>(Promise.resolve());
+  const onSaveRef = useRef(onSave);
+  onSaveRef.current = onSave;
   const [topicText, setTopicText] = useState('');
   const [topicSection, setTopicSection] = useState<SectionId>('actualidad');
   const [addingTopic, setAddingTopic] = useState(false);
@@ -33,8 +54,6 @@ export function CustomizeView({
   const [feedName, setFeedName] = useState('');
   const [feedUrl, setFeedUrl] = useState('');
   const [feedSection, setFeedSection] = useState<SectionId>('actualidad');
-  const [saving, setSaving] = useState(false);
-  const [savedFlag, setSavedFlag] = useState(false);
   const [importingOpml, setImportingOpml] = useState(false);
   const opmlInputRef = useRef<HTMLInputElement>(null);
 
@@ -45,6 +64,7 @@ export function CustomizeView({
     setImportingOpml(true);
     try {
       const xml = await file.text();
+      await flush();
       await onImportOpml(xml);
     } catch {
       // Toast is shown by parent
@@ -53,20 +73,63 @@ export function CustomizeView({
     }
   };
 
+  /** Guarda de a uno: un guardado lento nunca puede pisar a uno más nuevo. */
+  const flush = useCallback((): Promise<void> => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    savingRef.current = savingRef.current.then(async () => {
+      if (!pendingRef.current) return;
+      pendingRef.current = false;
+      setSaveState('saving');
+      try {
+        await onSaveRef.current(draftRef.current);
+        if (!pendingRef.current) setSaveState('saved');
+      } catch {
+        pendingRef.current = true;
+        setSaveState('error');
+      }
+    });
+    return savingRef.current;
+  }, []);
+
+  const setDraft = useCallback(
+    (next: UserProfile) => {
+      draftRef.current = next;
+      pendingRef.current = true;
+      setDraftState(next);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => void flush(), AUTOSAVE_DELAY_MS);
+    },
+    [flush],
+  );
+
   useEffect(() => {
-    setDraft(structuredClone(profile));
+    if (pendingRef.current) return;
+    draftRef.current = structuredClone(profile);
+    setDraftState(draftRef.current);
   }, [profile]);
 
-  const handleSave = async () => {
-    setSaving(true);
-    setSavedFlag(false);
-    try {
-      await onSave(draft);
-      setSavedFlag(true);
-      setTimeout(() => setSavedFlag(false), 2500);
-    } finally {
-      setSaving(false);
-    }
+  useEffect(() => () => void flush(), [flush]);
+
+  useEffect(() => {
+    if (!removedFeed) return;
+    const timer = window.setTimeout(() => setRemovedFeed(null), UNDO_MS);
+    return () => window.clearTimeout(timer);
+  }, [removedFeed]);
+
+  const removeFeed = (feed: FeedConfig) => {
+    setRemovedFeed({ feed, index: draft.feeds.findIndex((f) => f.id === feed.id) });
+    setDraft({ ...draft, feeds: draft.feeds.filter((f) => f.id !== feed.id) });
+  };
+
+  const undoRemoveFeed = () => {
+    if (!removedFeed) return;
+    const feeds = [...draft.feeds];
+    feeds.splice(removedFeed.index, 0, removedFeed.feed);
+    setDraft({ ...draft, feeds });
+    setRemovedFeed(null);
   };
 
   const handleAddTopic = async () => {
@@ -74,6 +137,7 @@ export function CustomizeView({
     if (!clean) return;
     setAddingTopic(true);
     try {
+      await flush();
       await onAddTopic(clean, topicSection);
       setTopicText('');
     } finally {
@@ -86,6 +150,7 @@ export function CustomizeView({
     if (!clean) return;
     setAddingYt(true);
     try {
+      await flush();
       await onAddYoutube(clean, ytSection);
       setYtInput('');
     } finally {
@@ -126,18 +191,24 @@ export function CustomizeView({
         <div>
           <h2 className="font-editorial text-3xl text-[var(--ink)]">Personalizar tu diario</h2>
           <p className="text-sm text-[var(--ink-soft)]">
-            Elige secciones, sigue temas libres o canales de YouTube en 1 clic y ajusta tus medios.
+            Elige qué temas, medios y canales quieres ver, y cuánto de cada uno.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={handleSave}
-          disabled={saving}
-          className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-xs font-semibold text-[var(--accent-ink)] shadow-sm transition hover:opacity-90 disabled:opacity-60"
-        >
-          {savedFlag && <Check className="h-4 w-4" />}
-          <span>{saving ? 'Guardando...' : savedFlag ? 'Cambios guardados' : 'Guardar preferencias'}</span>
-        </button>
+        <div aria-live="polite" className="text-xs font-semibold text-[var(--ink-soft)]">
+          {saveState === 'saving' ? (
+            <span className="inline-flex items-center gap-1.5">
+              <Loader2 className="h-4 w-4 animate-spin" />
+              Guardando...
+            </span>
+          ) : saveState === 'saved' ? (
+            <span className="inline-flex items-center gap-1.5 text-[var(--ok)]">
+              <Check className="h-4 w-4" />
+              Cambios guardados
+            </span>
+          ) : saveState === 'idle' ? (
+            <span className="font-normal">Tus cambios se guardan solos.</span>
+          ) : null}
+        </div>
       </div>
 
       {/* 1-click Topic & YouTube trackers */}
@@ -147,11 +218,11 @@ export function CustomizeView({
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] text-[var(--accent-ink)]">
               <Radio className="h-4 w-4" />
             </div>
-            <div className="flex-1 space-y-3">
+            <div className="min-w-0 flex-1 space-y-3">
               <div>
-                <h3 className="text-sm font-bold text-[var(--ink)]">Seguir un tema libre en 1 clic</h3>
+                <h3 className="text-sm font-bold text-[var(--ink)]">Seguir un tema</h3>
                 <p className="text-xs text-[var(--ink-soft)]">
-                  Crea un canal en vivo de Google News Chile (ej. <em>dólar en Chile</em>, <em>Colo-Colo</em>,{' '}
+                  Busca ese tema en Google News Chile y trae sus noticias (ej. <em>dólar en Chile</em>, <em>Colo-Colo</em>,{' '}
                   <em>Fórmula 1</em>).
                 </p>
               </div>
@@ -164,12 +235,12 @@ export function CustomizeView({
                   placeholder="Ej: dólar en Chile, cine..."
                   className="w-full rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3.5 py-2 text-sm text-[var(--ink)]"
                 />
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <select
                     aria-label="Sección del tema"
                     value={topicSection}
                     onChange={(e) => setTopicSection(e.target.value as SectionId)}
-                    className="flex-1 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2 text-xs text-[var(--ink)]"
+                    className="min-h-11 min-w-0 flex-1 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2 text-sm text-[var(--ink)] sm:min-h-9"
                   >
                     {SECTION_LIST.map((sec) => (
                       <option key={sec} value={sec}>
@@ -181,7 +252,7 @@ export function CustomizeView({
                     type="button"
                     onClick={() => void handleAddTopic()}
                     disabled={addingTopic || !topicText.trim()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-[var(--accent-ink)] disabled:opacity-50"
+                    className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold whitespace-nowrap text-[var(--accent-ink)] disabled:opacity-50 sm:min-h-9"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     <span>{addingTopic ? 'Agregando...' : 'Seguir tema'}</span>
@@ -197,9 +268,9 @@ export function CustomizeView({
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#b91c1c] text-white">
               <Play className="h-4 w-4 fill-current" />
             </div>
-            <div className="flex-1 space-y-3">
+            <div className="min-w-0 flex-1 space-y-3">
               <div>
-                <h3 className="text-sm font-bold text-[var(--ink)]">Seguir canal de YouTube (1 clic)</h3>
+                <h3 className="text-sm font-bold text-[var(--ink)]">Seguir un canal de YouTube</h3>
                 <p className="text-xs text-[var(--ink-soft)]">
                   Pega un <em>@usuario</em> o enlace de YouTube (ej. <em>@QuantumFracture</em> o{' '}
                   <em>@NateGentile7</em>) y verás sus videos nuevos aquí.
@@ -214,12 +285,12 @@ export function CustomizeView({
                   placeholder="Ej: @QuantumFracture o youtube.com/@canal"
                   className="w-full rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3.5 py-2 text-sm text-[var(--ink)]"
                 />
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <select
                     aria-label="Sección del canal de YouTube"
                     value={ytSection}
                     onChange={(e) => setYtSection(e.target.value as SectionId)}
-                    className="flex-1 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2 text-xs text-[var(--ink)]"
+                    className="min-h-11 min-w-0 flex-1 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2 text-sm text-[var(--ink)] sm:min-h-9"
                   >
                     {SECTION_LIST.map((sec) => (
                       <option key={sec} value={sec}>
@@ -231,7 +302,7 @@ export function CustomizeView({
                     type="button"
                     onClick={() => void handleAddYoutube()}
                     disabled={addingYt || !ytInput.trim()}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#b91c1c] px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                    className="inline-flex min-h-11 items-center gap-1.5 rounded-xl bg-[#b91c1c] px-4 py-2 text-xs font-semibold whitespace-nowrap text-white disabled:opacity-50 sm:min-h-9"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     <span>{addingYt ? 'Buscando...' : 'Agregar canal'}</span>
@@ -243,9 +314,58 @@ export function CustomizeView({
         </section>
       </div>
 
+      {/* Reading preferences */}
+      <section className="rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
+        <h3 className="text-sm font-bold text-[var(--ink)]">Cómo se ve tu portada</h3>
+        <div className="mt-3 flex flex-col gap-4 sm:flex-row sm:items-center sm:gap-10">
+          <fieldset className="flex flex-wrap items-center gap-3">
+            <legend className="float-left mr-3 text-sm text-[var(--ink)]">Noticias por sección</legend>
+            <div className="inline-flex overflow-hidden rounded-xl border border-[var(--line)]">
+              {STORIES_OPTIONS.map((count) => {
+                const active = draft.readingPreferences.storiesPerSection === count;
+                return (
+                  <button
+                    key={count}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        readingPreferences: { ...draft.readingPreferences, storiesPerSection: count },
+                      })
+                    }
+                    className={`h-11 w-11 text-sm font-semibold tabular-nums transition sm:h-9 sm:w-10 ${
+                      active
+                        ? 'bg-[var(--ink)] text-[var(--paper)]'
+                        : 'bg-[var(--paper)] text-[var(--ink-soft)] hover:text-[var(--ink)]'
+                    }`}
+                  >
+                    {count}
+                  </button>
+                );
+              })}
+            </div>
+          </fieldset>
+          <label className="flex min-h-11 cursor-pointer items-center gap-2.5 text-sm text-[var(--ink)]">
+            <input
+              type="checkbox"
+              checked={draft.readingPreferences.showImages}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  readingPreferences: { ...draft.readingPreferences, showImages: e.target.checked },
+                })
+              }
+              className="h-4 w-4 accent-[var(--accent)]"
+            />
+            <span>Mostrar fotos</span>
+          </label>
+        </div>
+      </section>
+
       {/* Sections */}
       <section className="rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-        <h3 className="text-sm font-bold text-[var(--ink)]">Las 6 secciones de tu diario</h3>
+        <h3 className="text-sm font-bold text-[var(--ink)]">Cuánto quieres ver de cada sección</h3>
         <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {SECTION_LIST.map((secId) => {
             const cfg = draft.sections[secId];
@@ -268,13 +388,15 @@ export function CustomizeView({
                     <span className={`h-2 w-2 rounded-full ${meta.dotClass}`} />
                     <span>{cfg.shortLabel}</span>
                   </label>
-                  <span className="text-[11px] font-semibold text-[var(--accent)] tabular-nums">
-                    {cfg.weight.toFixed(1)}x
+                  <span className="text-xs font-semibold text-[var(--accent)]">
+                    {weightLabel(cfg.weight)}
                   </span>
                 </div>
                 <p className="mt-1.5 text-[11px] leading-relaxed text-[var(--ink-soft)]">{cfg.description}</p>
                 <input
                   type="range"
+                  aria-label={`Cuánto quieres ver de ${cfg.shortLabel}`}
+                  aria-valuetext={weightLabel(cfg.weight)}
                   min={0.5}
                   max={2.0}
                   step={0.1}
@@ -332,7 +454,7 @@ export function CustomizeView({
                     })
                   }
                   aria-label={`Quitar ${item.keyword}`}
-                  className="opacity-70 hover:opacity-100"
+                  className="-my-1 -mr-2 rounded-full p-2 opacity-70 hover:opacity-100"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -377,7 +499,7 @@ export function CustomizeView({
                     })
                   }
                   aria-label={`Quitar ${kw}`}
-                  className="opacity-70 hover:opacity-100"
+                  className="-my-1 -mr-2 rounded-full p-2 opacity-70 hover:opacity-100"
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -435,26 +557,28 @@ export function CustomizeView({
           </button>
         </div>
 
-        <div className="space-y-4">
+        <div className="divide-y divide-[var(--line)] border-y border-[var(--line)]">
           {SECTION_LIST.map((secId) => {
             const feedsInSec = draft.feeds.filter((f) => f.section === secId);
             if (feedsInSec.length === 0) return null;
             const meta = SECTION_META[secId];
             return (
-              <div key={secId} className="space-y-2">
-                <div className="flex items-center gap-2">
+              <details key={secId} className="group">
+                <summary className="flex min-h-12 cursor-pointer list-none items-center gap-2.5 [&::-webkit-details-marker]:hidden">
                   <span className={`h-2 w-2 rounded-full ${meta.dotClass}`} />
-                  <h4 className="text-xs font-bold uppercase tracking-wide text-[var(--ink-soft)]">
-                    {meta.label}
-                  </h4>
-                </div>
-                <div className="grid gap-2 sm:grid-cols-2">
+                  <h4 className="text-sm font-semibold text-[var(--ink)]">{meta.label}</h4>
+                  <span className="ml-auto text-xs whitespace-nowrap text-[var(--ink-soft)] tabular-nums">
+                    {feedsInSec.filter((f) => f.enabled).length} de {feedsInSec.length} activos
+                  </span>
+                  <ChevronDown className="h-4 w-4 text-[var(--ink-soft)] transition-transform group-open:rotate-180" />
+                </summary>
+                <div className="grid gap-x-6 pb-3 sm:grid-cols-2">
                   {feedsInSec.map((feed) => (
                     <div
                       key={feed.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2"
+                      className="flex items-center justify-between gap-2"
                     >
-                      <label className="flex min-w-0 cursor-pointer items-center gap-2 text-xs">
+                      <label className="flex min-h-11 min-w-0 flex-1 cursor-pointer items-center gap-2.5 text-sm">
                         <input
                           type="checkbox"
                           checked={feed.enabled}
@@ -466,7 +590,7 @@ export function CustomizeView({
                               ),
                             })
                           }
-                          className="h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
+                          className="h-4 w-4 shrink-0 accent-[var(--accent)]"
                         />
                         <span className="truncate font-medium text-[var(--ink)]">{feed.name}</span>
                         {feed.isYoutube && (
@@ -482,18 +606,16 @@ export function CustomizeView({
                       </label>
                       <button
                         type="button"
-                        onClick={() =>
-                          setDraft({ ...draft, feeds: draft.feeds.filter((f) => f.id !== feed.id) })
-                        }
+                        onClick={() => removeFeed(feed)}
                         aria-label={`Quitar ${feed.name}`}
-                        className="shrink-0 rounded p-1 text-[var(--ink-soft)] hover:text-[var(--accent)]"
+                        className="shrink-0 rounded-lg p-3 text-[var(--ink-soft)] hover:text-[var(--accent)]"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        <Trash2 className="h-4 w-4" />
                       </button>
                     </div>
                   ))}
                 </div>
-              </div>
+              </details>
             );
           })}
         </div>
@@ -540,6 +662,38 @@ export function CustomizeView({
           </button>
         </div>
       </section>
+
+      {(removedFeed || saveState === 'error') && (
+        <div
+          role="status"
+          className="fixed inset-x-4 bottom-24 z-40 mx-auto flex max-w-md items-center gap-3 rounded-xl bg-[var(--ink)] py-1.5 pr-1.5 pl-4 text-sm text-[var(--paper)] shadow-lg sm:bottom-6"
+        >
+          {saveState === 'error' ? (
+            <>
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span className="flex-1">No se pudieron guardar tus cambios.</span>
+              <button
+                type="button"
+                onClick={() => void flush()}
+                className="min-h-11 rounded-lg px-3 font-semibold underline underline-offset-4"
+              >
+                Reintentar
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="min-w-0 flex-1 truncate">Quitaste {removedFeed?.feed.name}</span>
+              <button
+                type="button"
+                onClick={undoRemoveFeed}
+                className="min-h-11 rounded-lg px-3 font-semibold underline underline-offset-4"
+              >
+                Deshacer
+              </button>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }

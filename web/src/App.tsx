@@ -1,32 +1,24 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  Bookmark,
-  Headphones,
-  History,
-  Loader2,
-  Moon,
-  Newspaper,
-  Play,
-  RefreshCw,
-  Search,
-  SlidersHorizontal,
-  Smartphone,
-  Sparkles,
-  Sun,
-} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
-import { MarketStrip } from './components/MarketStrip';
+import { AppMenu } from './components/AppMenu';
 import { BolsaDashboard } from './components/BolsaDashboard';
-import { BriefingBar } from './components/BriefingBar';
-import { HeroStory } from './components/HeroStory';
-import { NewsCard } from './components/NewsCard';
-import { ReaderDrawer } from './components/ReaderDrawer';
-import { CustomizeView } from './components/CustomizeView';
-import { SavedList } from './components/SavedList';
-import { EditionsHistory } from './components/EditionsHistory';
 import { CurateModal } from './components/CurateModal';
-import { MobileModal } from './components/MobileModal';
+import { CustomizeView } from './components/CustomizeView';
+import { EditionBar, EditionNotice, FilterToggle, needsNotice } from './components/EditionBar';
+import { EditionsHistory } from './components/EditionsHistory';
+import { FilterPanel, hasActiveFilters, NO_FILTERS, type FrontFilters } from './components/FilterPanel';
+import { FrontClosing } from './components/FrontClosing';
+import { FrontPage } from './components/FrontPage';
+import { FrontMessage, FrontSkeleton } from './components/FrontStates';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
+import { MobileModal } from './components/MobileModal';
+import { ReaderDrawer } from './components/ReaderDrawer';
+import { SavedList } from './components/SavedList';
+import { MobileTabBar, SiteHeader, type FrontView, type TabId } from './components/SiteHeader';
+import { StoryList } from './components/StoryList';
+import type { StoryContext } from './components/StoryParts';
+import { savedToItem } from './lib/savedNotes';
+import { buildFrontPage, describeEditionDay, formatDay, matchesQuery, toDateKey, withoutHidden } from './lib/front';
 import { SECTION_LIST, SECTION_META } from './lib/sections';
 import type {
   ExchangeStatus,
@@ -40,8 +32,16 @@ import type {
   UserProfile,
 } from '../../shared/types';
 
-type TabId = 'portada' | 'guardadas' | 'personalizar' | 'historial';
-type MediaFilter = 'todo' | 'article' | 'video';
+interface Toast {
+  message: string;
+  action?: { label: string; run: () => void };
+}
+
+interface ReaderState {
+  item: RadarItem;
+  /** La lista que se estaba viendo al abrir, en su orden. Vacía si se llegó desde el buscador. */
+  queue: string[];
+}
 
 const THEME_STORAGE_KEY = 'radar-editorial-theme';
 
@@ -54,6 +54,33 @@ function getInitialDarkTheme(): boolean {
   } catch {
     return false;
   }
+}
+
+function describeError(err: unknown, fallback: string): string {
+  // fetch sin conexión lanza TypeError con un mensaje técnico en inglés.
+  if (err instanceof TypeError) {
+    return 'No hay conexión con Radar Editorial. Revisa que siga abierto en tu computador y que estés en la misma red Wi-Fi.';
+  }
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
+/** La app suele quedar abierta de un día para otro: la fecha de hoy tiene que avanzar sola. */
+function useTodayKey(): string {
+  const [todayKey, setTodayKey] = useState(() => toDateKey(new Date()));
+  useEffect(() => {
+    const refresh = () => setTodayKey(toDateKey(new Date()));
+    const timer = window.setInterval(refresh, 60_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, []);
+  return todayKey;
+}
+
+function readIds(items: RadarItem[]): ReadonlySet<string> {
+  return new Set(items.filter((it) => it.isRead).map((it) => it.id));
 }
 
 export default function App() {
@@ -69,20 +96,27 @@ export default function App() {
   const [refreshingMarkets, setRefreshingMarkets] = useState(false);
   const [loading, setLoading] = useState(true);
   const [collecting, setCollecting] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [curateOpen, setCurateOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchModalOpen, setSearchModalOpen] = useState(false);
-  const [selectedSection, setSelectedSection] = useState<SectionId | 'todas'>('todas');
-  const [mediaFilter, setMediaFilter] = useState<MediaFilter>('todo');
-  const [searchQuery, setSearchQuery] = useState('');
-  const [onlyCurated, setOnlyCurated] = useState(false);
-  const [hideRead, setHideRead] = useState(false);
-  const [readerItem, setReaderItem] = useState<RadarItem | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [view, setView] = useState<FrontView>('portada');
+  const [filters, setFilters] = useState<FrontFilters>(NO_FILTERS);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  // "Ocultar leídas" guarda las que estaban leídas al activarlo: así lo que lees ahora
+  // no desaparece bajo tus ojos ni rompe anterior/siguiente. null = filtro apagado.
+  const [hiddenIds, setHiddenIds] = useState<ReadonlySet<string> | null>(null);
+  const [brokenImages, setBrokenImages] = useState<ReadonlySet<string>>(new Set());
+  const [reader, setReader] = useState<ReaderState | null>(null);
+  const [toast, setToast] = useState<Toast | null>(null);
+  const toastTimerRef = useRef<number | undefined>(undefined);
+  const todayKey = useTodayKey();
 
-  const showToast = useCallback((msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(null), 3200);
+  const showToast = useCallback((message: string, action?: Toast['action']) => {
+    window.clearTimeout(toastTimerRef.current);
+    setToast({ message, action });
+    toastTimerRef.current = window.setTimeout(() => setToast(null), action ? 7000 : 3200);
   }, []);
 
   useEffect(() => {
@@ -119,8 +153,10 @@ export default function App() {
       if (e.key === 'Escape') {
         if (searchModalOpen) {
           setSearchModalOpen(false);
-        } else if (readerItem) {
-          setReaderItem(null);
+        } else if (menuOpen) {
+          setMenuOpen(false);
+        } else if (reader) {
+          setReader(null);
         } else if (curateOpen) {
           setCurateOpen(false);
         } else if (mobileOpen) {
@@ -131,7 +167,7 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [searchModalOpen, readerItem, curateOpen, mobileOpen]);
+  }, [searchModalOpen, menuOpen, reader, curateOpen, mobileOpen]);
 
   const loadMarkets = useCallback(async (force = false) => {
     if (force) setRefreshingMarkets(true);
@@ -149,114 +185,174 @@ export default function App() {
 
   const loadAll = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
+    void loadMarkets(false);
+    const [edRes, profRes, savedRes] = await Promise.allSettled([
+      api.listEditions(),
+      api.getProfile(),
+      api.listSaved(),
+    ]);
+    if (profRes.status === 'fulfilled') setProfile(profRes.value.profile);
+    if (savedRes.status === 'fulfilled') setSaved(savedRes.value.saved);
     try {
-      const [edRes, profRes, savedRes] = await Promise.all([
-        api.listEditions(),
-        api.getProfile(),
-        api.listSaved(),
-      ]);
-      setEditions(edRes.editions);
-      setProfile(profRes.profile);
-      setSaved(savedRes.saved);
-      if (edRes.editions.length > 0) {
-        const detail = await api.getEdition(edRes.editions[0].id);
+      if (edRes.status === 'rejected') throw edRes.reason;
+      setEditions(edRes.value.editions);
+      if (edRes.value.editions.length > 0) {
+        const detail = await api.getEdition(edRes.value.editions[0].id);
         setActiveEdition(detail.edition);
       }
-      void loadMarkets(false);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'No se pudo cargar tu diario.');
+      setLoadError(describeError(err, 'No se pudo cargar tu diario.'));
     } finally {
       setLoading(false);
     }
-  }, [loadMarkets, showToast]);
+  }, [loadMarkets]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
+  const items = useMemo(() => activeEdition?.items ?? [], [activeEdition?.items]);
   const savedUrls = useMemo(() => new Set(saved.map((s) => s.url)), [saved]);
   const showImages = profile?.readingPreferences.showImages ?? true;
-  const totalItemsCount = activeEdition?.items.length ?? 0;
-  const readItemsCount = useMemo(
-    () => (activeEdition?.items ?? []).filter((it) => it.isRead).length,
-    [activeEdition?.items],
+  const storiesPerSection = profile?.readingPreferences.storiesPerSection ?? 3;
+
+  const front = useMemo(
+    () => buildFrontPage(items, SECTION_LIST, storiesPerSection),
+    [items, storiesPerSection],
   );
-  const readPercent = totalItemsCount > 0 ? Math.round((readItemsCount / totalItemsCount) * 100) : 0;
+  const visibleFront = useMemo(
+    () => (hiddenIds ? withoutHidden(front, hiddenIds) : front),
+    [front, hiddenIds],
+  );
+  const frontRead = front.items.filter((it) => it.isRead).length;
+  const frontTotal = front.items.length;
 
-  const filteredItems = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return (activeEdition?.items ?? []).filter((item) => {
-      if (selectedSection !== 'todas' && item.section !== selectedSection) return false;
-      if (mediaFilter !== 'todo' && item.mediaType !== mediaFilter) return false;
-      if (onlyCurated && !item.summarySimpleEs) return false;
-      if (hideRead && item.isRead) return false;
-      if (q) {
-        const hay = `${item.titleEs ?? ''} ${item.title} ${item.summarySimpleEs ?? ''} ${item.rawSnippet} ${item.tags.join(' ')}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [activeEdition?.items, selectedSection, mediaFilter, onlyCurated, hideRead, searchQuery]);
+  const filtering = hasActiveFilters(filters);
+  const showsFront = view === 'portada' && !filtering;
 
-  const heroStory = useMemo(() => {
-    if (selectedSection !== 'todas' || mediaFilter !== 'todo' || searchQuery.trim()) return null;
-    return filteredItems.find((i) => i.isFeatured) ?? filteredItems[0] ?? null;
-  }, [filteredItems, selectedSection, mediaFilter, searchQuery]);
+  const listItems = useMemo(
+    () =>
+      items.filter((item) => {
+        if (view === 'videos' ? item.mediaType !== 'video' : view !== 'portada' && item.section !== view) return false;
+        if (filters.media !== 'todo' && item.mediaType !== filters.media) return false;
+        if (filters.onlyCurated && !item.summarySimpleEs) return false;
+        if (hiddenIds?.has(item.id)) return false;
+        return matchesQuery(item, filters.query);
+      }),
+    [items, view, filters, hiddenIds],
+  );
 
-  const listItems = useMemo(() => {
-    if (!heroStory) return filteredItems;
-    return filteredItems.filter((i) => i.id !== heroStory.id);
-  }, [filteredItems, heroStory]);
+  const shownItems = showsFront ? visibleFront.items : listItems;
+  const navSections = SECTION_LIST.filter(
+    (id) => profile?.sections[id]?.enabled !== false || items.some((it) => it.section === id),
+  );
+
+  const showEdition = (edition: RadarEditionDetail) => {
+    setActiveEdition(edition);
+    setLoadError(null);
+    setHiddenIds((prev) => (prev ? readIds(edition.items) : null));
+    setBrokenImages(new Set());
+  };
+
+  const selectView = (next: FrontView) => {
+    setTab('portada');
+    setView(next);
+    setFilters(NO_FILTERS);
+    setFiltersOpen(false);
+    setHiddenIds((prev) => (prev ? readIds(items) : null));
+    window.scrollTo({ top: 0 });
+  };
+
+  const toggleFilters = () => {
+    if (filtersOpen) setFilters(NO_FILTERS);
+    setFiltersOpen(!filtersOpen);
+  };
+
+  const selectTab = (next: TabId) => {
+    setTab(next);
+    window.scrollTo({ top: 0 });
+  };
 
   const handleCollect = async () => {
+    if (collecting) return;
     setCollecting(true);
     try {
       const { edition, statuses } = await api.collectNow();
       const okCount = statuses.filter((s) => s.ok).length;
-      setActiveEdition(edition);
+      selectView('portada');
+      showEdition(edition);
       const list = await api.listEditions();
       setEditions(list.editions);
-      setSelectedSection('todas');
-      setMediaFilter('todo');
-      setTab('portada');
       void loadMarkets(true);
-      showToast(`Listo: ${edition.items.length} noticias, reportes y videos de ${okCount} fuentes.`);
+      showToast(`Listo: ${edition.items.length.toLocaleString('es-CL')} noticias y videos de ${okCount} fuentes.`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Error al actualizar noticias.');
+      showToast(describeError(err, 'No se pudieron traer las noticias. Inténtalo de nuevo.'));
     } finally {
       setCollecting(false);
     }
   };
 
+  const applyRead = useCallback((ids: ReadonlySet<string>, isRead: boolean) => {
+    const patch = (it: RadarItem) => (ids.has(it.id) ? { ...it, isRead } : it);
+    setActiveEdition((prev) => (prev ? { ...prev, items: prev.items.map(patch) } : prev));
+    setReader((prev) => (prev ? { ...prev, item: patch(prev.item) } : prev));
+  }, []);
+
+  /** Se ve al instante; si el servidor no lo guarda, vuelve atrás y avisa. */
+  const setRead = async (targets: RadarItem[], isRead: boolean) => {
+    const changed = targets.filter((it) => it.isRead !== isRead);
+    if (changed.length === 0) return;
+    applyRead(new Set(changed.map((it) => it.id)), isRead);
+    const results = await Promise.allSettled(changed.map((it) => api.setItemRead(it.id, isRead)));
+    const failed = changed.filter((_, i) => results[i].status === 'rejected');
+    if (failed.length > 0) {
+      applyRead(new Set(failed.map((it) => it.id)), !isRead);
+      showToast('No pudimos guardar qué noticias leíste. Revisa la conexión con tu computador.');
+    }
+  };
+
+  const openReader = (item: RadarItem, queue: string[]) => {
+    setReader({ item, queue });
+    void setRead([item], true);
+  };
+
+  /** Una guardada puede venir de una edición antigua: se lee sin lista ni avance de portada. */
+  const openSaved = (article: SavedArticle) => setReader({ item: savedToItem(article), queue: [] });
+
+  const handleToggleRead = (item: RadarItem) => void setRead([item], !item.isRead);
+
+  const handleMarkFrontRead = () => {
+    const pending = front.items.filter((it) => !it.isRead);
+    void setRead(pending, true);
+    showToast('Portada marcada como leída.', {
+      label: 'Deshacer',
+      run: () => void setRead(pending.map((it) => ({ ...it, isRead: true })), false),
+    });
+  };
+
   const handleToggleSave = async (item: RadarItem) => {
-    if (savedUrls.has(item.url)) {
+    try {
       const existing = saved.find((s) => s.url === item.url);
       if (existing) {
         await api.deleteSaved(existing.id);
         setSaved((prev) => prev.filter((s) => s.id !== existing.id));
         showToast('Quitada de tus guardadas.');
+        return;
       }
-      return;
+      const { article } = await api.addSaved({
+        itemId: item.id,
+        section: item.section,
+        title: item.titleEs || item.title,
+        url: item.url,
+        imageUrl: item.imageUrl,
+        summarySimpleEs: item.summarySimpleEs || item.rawSnippet,
+      });
+      setSaved((prev) => [article, ...prev]);
+      showToast('Guardada en tu lista.');
+    } catch (err) {
+      showToast(describeError(err, 'No se pudo cambiar tus guardadas.'));
     }
-    const { article } = await api.addSaved({
-      itemId: item.id,
-      section: item.section,
-      title: item.titleEs || item.title,
-      url: item.url,
-      imageUrl: item.imageUrl,
-      summarySimpleEs: item.summarySimpleEs || item.rawSnippet,
-    });
-    setSaved((prev) => [article, ...prev]);
-    showToast('Guardada en tu lista.');
-  };
-
-  const handleToggleRead = async (item: RadarItem) => {
-    const nextRead = !item.isRead;
-    const { item: updated } = await api.setItemRead(item.id, nextRead);
-    setActiveEdition((prev) =>
-      prev ? { ...prev, items: prev.items.map((it) => (it.id === item.id ? updated : it)) } : prev,
-    );
-    if (readerItem?.id === item.id) setReaderItem(updated);
   };
 
   const handleFeedback = async (keyword: string, action: 'boost' | 'mute') => {
@@ -272,20 +368,19 @@ export default function App() {
   const handleSaveProfile = async (next: UserProfile) => {
     const { profile: savedProf } = await api.saveProfile(next);
     setProfile(savedProf);
-    showToast('Preferencias guardadas.');
   };
 
   const handleAddTopic = async (topic: string, section: SectionId) => {
     const { profile: updated } = await api.addTopic(topic, section);
     setProfile(updated);
-    showToast(`Ahora sigues el tema "${topic}". Pulsa "Actualizar noticias" para traerlo.`);
+    showToast(`Ahora sigues el tema "${topic}". Pulsa "Actualizar" para traerlo.`);
   };
 
   const handleAddYoutube = async (channel: string, section: SectionId) => {
     try {
       const { profile: updated, channel: resolved } = await api.addYoutubeChannel(channel, section);
       setProfile(updated);
-      showToast(`Canal agregado: ${resolved.name}. Pulsa "Actualizar noticias" para ver sus videos.`);
+      showToast(`Canal agregado: ${resolved.name}. Pulsa "Actualizar" para ver sus videos.`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'No se pudo agregar el canal.');
       throw err;
@@ -345,15 +440,17 @@ export default function App() {
     const res = await api.removeWatchlistTicker(symbol);
     setProfile(res.profile);
     setQuotes((prev) => prev.filter((q) => q.symbol.toUpperCase() !== symbol.toUpperCase()));
-    showToast(`Quitada ${symbol} de tu Watchlist.`);
+    showToast('Quitada de tu lista de bolsa.');
   };
 
   const handleSelectEdition = async (id: string) => {
-    const detail = await api.getEdition(id);
-    setActiveEdition(detail.edition);
-    setSelectedSection('todas');
-    setMediaFilter('todo');
-    setTab('portada');
+    try {
+      const detail = await api.getEdition(id);
+      selectView('portada');
+      showEdition(detail.edition);
+    } catch (err) {
+      showToast(describeError(err, 'No se pudo abrir esa edición.'));
+    }
   };
 
   const handleUpdateSaved = async (id: string, patch: { notes?: string; status?: SavedStatus }) => {
@@ -367,427 +464,270 @@ export default function App() {
     showToast('Eliminada de guardadas.');
   };
 
-  const jumpToSection = (sec: SectionId) => {
-    setSelectedSection(sec);
-    setMediaFilter('todo');
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+  const story: StoryContext = {
+    hasImage: (item) => showImages && Boolean(item.imageUrl) && !brokenImages.has(item.id),
+    isSaved: (item) => savedUrls.has(item.url),
+    onImageError: (item) => setBrokenImages((prev) => new Set(prev).add(item.id)),
+    onOpenReader: (item) =>
+      openReader(
+        item,
+        shownItems.map((it) => it.id),
+      ),
+    onToggleSave: (item) => {
+      // Desde una tarjeta un toque de más borraría las notas; el lector y Guardadas sí preguntan antes.
+      if (saved.some((s) => s.url === item.url && s.notes.trim())) {
+        showToast('Esta noticia tiene notas tuyas. Quítala desde Guardadas.', {
+          label: 'Ver guardadas',
+          run: () => selectTab('guardadas'),
+        });
+        return;
+      }
+      void handleToggleSave(item);
+    },
+    onToggleRead: handleToggleRead,
   };
 
-  const todayPretty = (() => {
-    const raw = new Date().toLocaleDateString('es-CL', {
-      weekday: 'long',
-      day: 'numeric',
-      month: 'long',
-      year: 'numeric',
-    });
-    return raw.charAt(0).toUpperCase() + raw.slice(1);
-  })();
+  const readerItem = reader?.item ?? null;
+  const readerQueue = reader
+    ? reader.queue.flatMap((id) => items.find((it) => it.id === id) ?? [])
+    : [];
+  const readerIndex = readerQueue.findIndex((it) => it.id === readerItem?.id);
+  const stepReader = (offset: number) => {
+    const target = readerIndex >= 0 ? readerQueue[readerIndex + offset] : undefined;
+    return target && reader ? () => openReader(target, reader.queue) : undefined;
+  };
 
-  const navTabs = [
-    { id: 'portada' as TabId, label: 'Portada', fullLabel: 'Portada y Secciones', icon: Newspaper },
-    { id: 'guardadas' as TabId, label: 'Guardadas', fullLabel: `Guardadas (${saved.length})`, icon: Bookmark },
-    { id: 'personalizar' as TabId, label: 'Ajustes', fullLabel: 'Personalizar Diario', icon: SlidersHorizontal },
-    { id: 'historial' as TabId, label: 'Historial', fullLabel: 'Historial', icon: History },
-  ];
+  // Un aviso al terminar la portada, una vez y sin tapar la noticia que se está leyendo.
+  const frontDone = frontTotal > 0 && frontRead === frontTotal;
+  const wasDoneRef = useRef<{ editionId: string; done: boolean } | null>(null);
+  useEffect(() => {
+    if (!activeEdition || reader) return;
+    const before = wasDoneRef.current;
+    wasDoneRef.current = { editionId: activeEdition.id, done: frontDone };
+    if (before && before.editionId === activeEdition.id && !before.done && frontDone && !toast) {
+      showToast('Estás al día: terminaste la portada.');
+    }
+  }, [activeEdition, frontDone, reader, toast, showToast]);
+
+  const today = formatDay(todayKey, true);
+  const todayLabel = today.charAt(0).toUpperCase() + today.slice(1);
+  const editionDay = activeEdition ? describeEditionDay(activeEdition, todayKey) : null;
+  const isLatest = !activeEdition || editions.length === 0 || editions[0].id === activeEdition.id;
+
+  const listTitle =
+    view === 'videos'
+      ? 'Videos de tus canales'
+      : view !== 'portada'
+        ? SECTION_META[view].label
+        : 'Resultados en esta edición';
+  const listCount = `${listItems.length.toLocaleString('es-CL')} ${
+    view === 'videos' ? (listItems.length === 1 ? 'video' : 'videos') : listItems.length === 1 ? 'noticia' : 'noticias'
+  }`;
+  const showsDashboard = view === 'bolsa' && !filtering;
 
   return (
     <div className="min-h-screen bg-[var(--paper)] text-[var(--ink)]">
-      {/* Masthead */}
-      <header className="sticky top-0 z-30 bg-[var(--paper)]/94 backdrop-blur-md">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-2 px-4 py-3 sm:gap-3 sm:px-6 sm:py-3.5">
-          <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent)] text-[var(--accent-ink)] shadow-sm sm:h-10 sm:w-10">
-              <Newspaper className="h-5 w-5" />
-            </div>
-            <div className="min-w-0">
-              <h1 className="font-editorial truncate text-2xl leading-none tracking-tight text-[var(--ink)] sm:text-3xl">
-                Radar Editorial
-              </h1>
-              <p className="mt-0.5 truncate text-[11px] text-[var(--ink-soft)]">
-                {todayPretty} · Tu diario personal sin ruido
-              </p>
-            </div>
-          </div>
+      <SiteHeader
+        tab={tab}
+        view={view}
+        sections={navSections}
+        hasVideos={items.some((it) => it.mediaType === 'video')}
+        todayLabel={todayLabel}
+        savedCount={saved.length}
+        collecting={collecting}
+        menuOpen={menuOpen}
+        onSelectView={selectView}
+        onSelectTab={selectTab}
+        onSearch={() => setSearchModalOpen(true)}
+        onCollect={() => void handleCollect()}
+        onToggleMenu={() => setMenuOpen((open) => !open)}
+      />
 
-          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
-            <button
-              type="button"
-              onClick={() => setSearchModalOpen(true)}
-              aria-label="Buscar en todo tu diario"
-              title="Buscar en tus ediciones y notas (⌘K)"
-              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] sm:px-3"
-            >
-              <Search className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden md:inline">Buscar</span>
-              <kbd className="hidden rounded border border-[var(--line)] bg-[var(--paper)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-soft)] md:inline-block">
-                ⌘K
-              </kbd>
-            </button>
-
-            <span
-              title="Definiremos el formato de podcast y las voces en la Fase 2"
-              className="hidden items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--paper-muted)]/70 px-3 py-1.5 text-[11px] font-medium text-[var(--ink-soft)] lg:inline-flex"
-            >
-              <Headphones className="h-3.5 w-3.5" />
-              <span>Audio · Fase 2</span>
-            </span>
-
-            <button
-              type="button"
-              onClick={() => setMobileOpen(true)}
-              aria-label="Abrir en tu celular con código QR"
-              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] sm:px-3"
-              title="Abrir en tu celular con código QR"
-            >
-              <Smartphone className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden sm:inline">Celular / QR</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setCurateOpen(true)}
-              className="hidden h-9 items-center gap-1.5 rounded-xl border border-[var(--ok)]/40 bg-[var(--ok-soft)] px-3 text-xs font-semibold text-[var(--ok)] transition hover:opacity-85 md:inline-flex"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>Curar con Antigravity</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={handleCollect}
-              disabled={collecting}
-              aria-label="Actualizar noticias y cotizaciones"
-              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-60 sm:px-3"
-              title="Actualizar noticias y cotizaciones"
-            >
-              {collecting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-              <span className="hidden sm:inline">Actualizar noticias</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setDark((d) => !d)}
-              aria-label="Cambiar modo claro u oscuro"
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] text-[var(--ink-soft)] transition hover:text-[var(--ink)]"
-            >
-              {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </button>
-          </div>
-        </div>
-
-        {/* Desktop navigation + reading progress pill */}
-        <nav className="mx-auto hidden max-w-6xl items-center justify-between gap-3 px-6 pb-2.5 sm:flex">
-          <div className="flex items-center gap-1">
-            {navTabs.map(({ id, fullLabel, icon: Icon }) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setTab(id)}
-                className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition ${
-                  tab === id
-                    ? 'bg-[var(--ink)] text-[var(--paper)]'
-                    : 'text-[var(--ink-soft)] hover:bg-[var(--paper-muted)] hover:text-[var(--ink)]'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                <span>{fullLabel}</span>
-              </button>
-            ))}
-          </div>
-
-          {totalItemsCount > 0 && (
-            <div
-              aria-label={`Progreso de lectura: ${readItemsCount} de ${totalItemsCount} noticias leídas`}
-              className="inline-flex shrink-0 items-center gap-2 rounded-full border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-1 text-[11px] font-semibold tabular-nums text-[var(--ink-soft)]"
-            >
-              <span>
-                Leídas {readItemsCount}/{totalItemsCount}
-              </span>
-              <span className="h-1.5 w-16 overflow-hidden rounded-full bg-[var(--paper-muted)]">
-                <span
-                  style={{ width: `${readPercent}%` }}
-                  className="block h-full rounded-full bg-[var(--accent)] transition-all duration-300"
-                />
-              </span>
-            </div>
-          )}
-        </nav>
-
-        {/* Mobile reading progress pill */}
-        {totalItemsCount > 0 && (
-          <div className="flex items-center justify-between gap-2 px-4 pb-2 sm:hidden">
-            <span className="truncate text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">
-              Edición de hoy
-            </span>
-            <div
-              aria-label={`Progreso de lectura: ${readItemsCount} de ${totalItemsCount} noticias leídas`}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 py-0.5 text-[10px] font-semibold tabular-nums text-[var(--ink-soft)]"
-            >
-              <span>
-                Leídas {readItemsCount}/{totalItemsCount}
-              </span>
-              <span className="h-1.5 w-12 overflow-hidden rounded-full bg-[var(--paper-muted)]">
-                <span
-                  style={{ width: `${readPercent}%` }}
-                  className="block h-full rounded-full bg-[var(--accent)] transition-all duration-300"
-                />
-              </span>
-            </div>
-          </div>
-        )}
-
-        <div className="editorial-masthead-rule" aria-hidden="true" />
-      </header>
-
-      <main className="mx-auto max-w-6xl space-y-6 px-4 pt-5 pb-24 sm:space-y-7 sm:px-6 sm:pt-6 sm:pb-10">
+      <main className="mx-auto max-w-6xl px-4 pt-3 pb-28 sm:px-6 sm:pt-4 sm:pb-12">
         {loading ? (
-          <div className="flex items-center justify-center gap-2 py-24 text-sm text-[var(--ink-soft)]">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            <span>Preparando tu diario y cotizaciones...</span>
-          </div>
+          <FrontSkeleton />
         ) : tab === 'portada' ? (
-          activeEdition ? (
-            <>
-              {/* Live Market Strip */}
-              {selectedSection === 'todas' && (
-                <MarketStrip
-                  quotes={quotes}
-                  exchanges={exchanges}
-                  onOpenBolsa={() => jumpToSection('bolsa')}
+          activeEdition && editionDay ? (
+            <div className="flex flex-col gap-10">
+              <div className="-mb-9 space-y-1 sm:-mb-7">
+                <EditionNotice
+                  day={editionDay}
+                  isLatest={isLatest}
+                  todayLabel={formatDay(todayKey)}
+                  collecting={collecting}
+                  onCollect={() => void handleCollect()}
+                  onGoToLatest={() => void handleSelectEdition(editions[0].id)}
                 />
-              )}
-
-              {selectedSection === 'todas' && mediaFilter === 'todo' && !searchQuery.trim() && (
-                <div className="space-y-6">
-                  <div className="space-y-1">
-                    <h2 className="font-editorial text-3xl leading-tight text-[var(--ink)] sm:text-5xl">
-                      {activeEdition.title}
-                    </h2>
-                    {activeEdition.summaryIntro && (
-                      <p className="max-w-3xl text-sm leading-relaxed text-[var(--ink-soft)] sm:text-[15px]">
-                        {activeEdition.summaryIntro}
-                      </p>
-                    )}
-                  </div>
-
-                  <BriefingBar
-                    bullets={activeEdition.briefingBullets}
-                    onSelectSection={jumpToSection}
+                {view === 'portada' ? (
+                  <EditionBar
+                    edition={activeEdition}
+                    day={editionDay}
+                    dayShown={needsNotice(editionDay, isLatest)}
+                    read={frontRead}
+                    total={frontTotal}
+                    filtersOpen={filtersOpen}
+                    hidingRead={hiddenIds !== null}
+                    onToggleFilters={toggleFilters}
+                    onCurate={() => setCurateOpen(true)}
                   />
-
-                  {heroStory && (
-                    <HeroStory
-                      item={heroStory}
-                      showImages={showImages}
-                      isSaved={savedUrls.has(heroStory.url)}
-                      onOpenReader={setReaderItem}
-                      onToggleSave={handleToggleSave}
-                    />
-                  )}
-                </div>
-              )}
-
-              {/* Filters & search */}
-              <div className="flex flex-col gap-3 border-y border-[var(--line)] py-3.5">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedSection('todas')}
-                      className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
-                        selectedSection === 'todas'
-                          ? 'bg-[var(--ink)] text-[var(--paper)]'
-                          : 'border border-[var(--line)] bg-[var(--paper-elevated)] text-[var(--ink-soft)] hover:text-[var(--ink)]'
-                      }`}
-                    >
-                      Todas
-                    </button>
-                    {SECTION_LIST.map((secId) => {
-                      const meta = SECTION_META[secId];
-                      const active = selectedSection === secId;
-                      return (
-                        <button
-                          key={secId}
-                          type="button"
-                          onClick={() => setSelectedSection(secId)}
-                          className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold transition ${
-                            active
-                              ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                              : 'border border-[var(--line)] bg-[var(--paper-elevated)] text-[var(--ink-soft)] hover:text-[var(--ink)]'
-                          }`}
-                        >
-                          <span className={`h-2 w-2 rounded-full ${active ? 'bg-white' : meta.dotClass}`} />
-                          <span>{meta.shortLabel}</span>
-                        </button>
-                      );
-                    })}
+                ) : (
+                  <div className="flex items-end justify-between gap-4 pt-2">
+                    <div>
+                      <h2 className="font-editorial text-3xl leading-tight text-[var(--ink)] sm:text-5xl">{listTitle}</h2>
+                      {!showsDashboard && (
+                        <p role="status" className="mt-0.5 text-sm text-[var(--ink-soft)] tabular-nums">
+                          {listCount}
+                        </p>
+                      )}
+                    </div>
+                    <FilterToggle open={filtersOpen} hidingRead={hiddenIds !== null} onToggle={toggleFilters} />
                   </div>
-
-                  {/* Media type pills */}
-                  <div className="inline-flex rounded-full border border-[var(--line)] bg-[var(--paper-elevated)] p-0.5 text-xs">
-                    {(
-                      [
-                        { id: 'todo', label: 'Todo' },
-                        { id: 'article', label: 'Artículos' },
-                        { id: 'video', label: 'Videos' },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => setMediaFilter(opt.id)}
-                        className={`inline-flex items-center gap-1 rounded-full px-3 py-1 font-semibold transition ${
-                          mediaFilter === opt.id
-                            ? 'bg-[var(--ink)] text-[var(--paper)]'
-                            : 'text-[var(--ink-soft)] hover:text-[var(--ink)]'
-                        }`}
-                      >
-                        {opt.id === 'video' && <Play className="h-2.5 w-2.5 fill-current" />}
-                        <span>{opt.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-3">
-                  <div className="relative w-full sm:max-w-xs sm:flex-1">
-                    <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--ink-soft)]" />
-                    <input
-                      type="search"
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Buscar noticias, acciones o temas..."
-                      className="w-full rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] py-1.5 pr-3 pl-8 text-xs text-[var(--ink)] focus:outline-none focus:ring-2 focus:ring-[var(--accent)]/30"
-                    />
-                  </div>
-                  {(activeEdition.curatedCount ?? 0) > 0 && (
-                    <label className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-soft)]">
-                      <input
-                        type="checkbox"
-                        checked={onlyCurated}
-                        onChange={(e) => setOnlyCurated(e.target.checked)}
-                        className="h-3.5 w-3.5 accent-[var(--accent)]"
-                      />
-                      <span>Solo resumidas</span>
-                    </label>
-                  )}
-                  <label className="flex cursor-pointer items-center gap-1.5 text-xs text-[var(--ink-soft)]">
-                    <input
-                      type="checkbox"
-                      checked={hideRead}
-                      onChange={(e) => setHideRead(e.target.checked)}
-                      className="h-3.5 w-3.5 accent-[var(--accent)]"
-                    />
-                    <span>Ocultar leídas</span>
-                  </label>
-                </div>
+                )}
+                {filtersOpen && (
+                  <FilterPanel
+                    filters={filters}
+                    onChange={setFilters}
+                    hideRead={hiddenIds !== null}
+                    onHideReadChange={(hide) => setHiddenIds(hide ? readIds(items) : null)}
+                    showMedia={view !== 'videos'}
+                    showCurated={(activeEdition.curatedCount ?? 0) > 0}
+                  />
+                )}
               </div>
 
-              {/* Bolsa Dashboard when viewing Bolsa section */}
-              {selectedSection === 'bolsa' && (
-                <BolsaDashboard
-                  quotes={quotes}
-                  exchanges={exchanges}
-                  updatedAt={marketsUpdatedAt}
-                  refreshing={refreshingMarkets}
-                  onRefresh={() => loadMarkets(true)}
-                  onAddTicker={handleAddTicker}
-                  onRemoveTicker={handleRemoveTicker}
-                />
-              )}
-
-              {listItems.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-[var(--line)] bg-[var(--paper-elevated)] p-10 text-center text-sm text-[var(--ink-soft)]">
-                  No encontramos contenido con ese filtro. Prueba cambiando de sección o de tipo (Artículos / Videos).
-                </div>
-              ) : selectedSection === 'todas' && mediaFilter === 'todo' && !searchQuery.trim() ? (
-                <div className="space-y-12">
-                  {SECTION_LIST.map((secId) => {
-                    const itemsInSec = listItems.filter((it) => it.section === secId);
-                    if (itemsInSec.length === 0) return null;
-                    const meta = SECTION_META[secId];
-                    const preview = itemsInSec.slice(0, profile?.readingPreferences.storiesPerSection ?? 3);
-                    return (
-                      <section key={secId} className="space-y-4">
-                        <div className="flex items-end justify-between border-b border-[var(--line)] pb-2.5">
-                          <div className="flex items-center gap-2.5">
-                            <span className={`h-3 w-3 rounded-full ${meta.dotClass}`} />
-                            <h3 className="font-editorial text-3xl text-[var(--ink)]">{meta.label}</h3>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => jumpToSection(secId)}
-                            className="text-xs font-semibold text-[var(--accent)] hover:underline"
-                          >
-                            {secId === 'bolsa'
-                              ? `Ver Watchlist y las ${itemsInSec.length} →`
-                              : `Ver las ${itemsInSec.length} →`}
-                          </button>
-                        </div>
-                        <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-                          {preview.map((item) => (
-                            <NewsCard
-                              key={item.id}
-                              item={item}
-                              showImages={showImages}
-                              isSaved={savedUrls.has(item.url)}
-                              onOpenReader={setReaderItem}
-                              onToggleSave={handleToggleSave}
-                              onToggleRead={handleToggleRead}
-                            />
-                          ))}
-                        </div>
-                      </section>
-                    );
-                  })}
-                </div>
+              {items.length === 0 ? (
+                <FrontMessage
+                  title="Esta edición llegó vacía"
+                  action={{
+                    label: 'Buscar de nuevo',
+                    busyLabel: 'Buscando noticias…',
+                    busy: collecting,
+                    run: () => void handleCollect(),
+                  }}
+                >
+                  Ninguna de tus fuentes respondió. Suele pasar cuando el computador está sin internet.
+                </FrontMessage>
+              ) : showsFront ? (
+                <>
+                  <FrontPage
+                    edition={activeEdition}
+                    front={visibleFront}
+                    story={story}
+                    quotes={quotes}
+                    exchanges={exchanges}
+                    onOpenSection={selectView}
+                  />
+                  <FrontClosing
+                    read={frontRead}
+                    total={frontTotal}
+                    unread={navSections.map((id) => ({
+                      id,
+                      count: items.filter((it) => it.section === id && !it.isRead).length,
+                    }))}
+                    onMarkAllRead={handleMarkFrontRead}
+                    onOpenSection={selectView}
+                  />
+                </>
               ) : (
-                <section className="space-y-4">
-                  <div className="flex items-center justify-between">
-                    <h3 className="font-editorial text-3xl text-[var(--ink)]">
-                      {mediaFilter === 'video'
-                        ? 'Videos de tus canales de YouTube'
-                        : selectedSection === 'bolsa'
-                          ? 'Reportes de ganancias y noticias bursátiles'
-                          : selectedSection !== 'todas'
-                            ? SECTION_META[selectedSection].label
-                            : 'Resultados'}
-                    </h3>
-                    <span className="text-xs text-[var(--ink-soft)]">{listItems.length} elementos</span>
-                  </div>
-                  <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-                    {listItems.map((item) => (
-                      <NewsCard
-                        key={item.id}
-                        item={item}
-                        showImages={showImages}
-                        isSaved={savedUrls.has(item.url)}
-                        onOpenReader={setReaderItem}
-                        onToggleSave={handleToggleSave}
-                        onToggleRead={handleToggleRead}
+                <>
+                  {showsDashboard && (
+                    <BolsaDashboard
+                      quotes={quotes}
+                      exchanges={exchanges}
+                      updatedAt={marketsUpdatedAt}
+                      refreshing={refreshingMarkets}
+                      onRefresh={() => loadMarkets(true)}
+                      onAddTicker={handleAddTicker}
+                      onRemoveTicker={handleRemoveTicker}
+                    />
+                  )}
+                  <section aria-label={listTitle} className="space-y-4">
+                    {view === 'portada' && (
+                      <div>
+                        <h2 className="font-editorial text-3xl leading-tight text-[var(--ink)]">{listTitle}</h2>
+                        <p role="status" className="mt-0.5 text-sm text-[var(--ink-soft)] tabular-nums">
+                          {listCount}
+                        </p>
+                      </div>
+                    )}
+                    {showsDashboard && (
+                      <div>
+                        <h3 className="font-editorial text-3xl leading-tight text-[var(--ink)]">Noticias de la bolsa</h3>
+                        <p className="mt-0.5 text-sm text-[var(--ink-soft)] tabular-nums">{listCount}</p>
+                      </div>
+                    )}
+                    {listItems.length > 0 ? (
+                      <StoryList
+                        items={listItems}
+                        story={story}
+                        section={!filtering && view !== 'portada' && view !== 'videos' ? view : undefined}
+                        videos={view === 'videos'}
                       />
-                    ))}
-                  </div>
-                </section>
+                    ) : (
+                      <p className="max-w-xl py-6 text-[15px] leading-relaxed text-[var(--ink-soft)]">
+                        {filtering
+                          ? 'Ninguna noticia de esta edición calza con esos filtros. Prueba con menos palabras o busca en los días anteriores.'
+                          : hiddenIds
+                            ? 'Ya leíste todo lo que había aquí. Desactiva "Ocultar leídas" para volver a verlo.'
+                            : 'Esta edición no trae noticias en esta sección.'}
+                      </p>
+                    )}
+                    {filtering && listItems.length === 0 && (
+                      <div className="flex flex-wrap gap-x-6 text-sm font-semibold text-[var(--accent)]">
+                        <button
+                          type="button"
+                          onClick={() => setFilters(NO_FILTERS)}
+                          className="min-h-11 underline-offset-4 hover:underline"
+                        >
+                          Quitar filtros
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setSearchModalOpen(true)}
+                          className="min-h-11 underline-offset-4 hover:underline"
+                        >
+                          Buscar en todas tus ediciones
+                        </button>
+                      </div>
+                    )}
+                  </section>
+                </>
               )}
-            </>
-          ) : (
-            <div className="rounded-3xl border border-dashed border-[var(--line)] bg-[var(--paper-elevated)] p-12 text-center space-y-4">
-              <h2 className="font-editorial text-3xl text-[var(--ink)]">Aún no hay ediciones</h2>
-              <button
-                type="button"
-                onClick={handleCollect}
-                disabled={collecting}
-                className="inline-flex items-center gap-2 rounded-xl bg-[var(--accent)] px-5 py-2.5 text-sm font-semibold text-[var(--accent-ink)]"
-              >
-                <RefreshCw className="h-4 w-4" />
-                <span>Traer noticias de hoy</span>
-              </button>
             </div>
+          ) : loadError ? (
+            <FrontMessage
+              title="No pudimos cargar tu diario"
+              action={{ label: 'Reintentar', busyLabel: 'Cargando…', busy: loading, run: () => void loadAll() }}
+            >
+              {loadError} Tus ediciones y guardadas no se pierden.
+            </FrontMessage>
+          ) : (
+            <FrontMessage
+              title="Tu primera portada"
+              action={{
+                label: 'Traer noticias de hoy',
+                busyLabel: 'Buscando noticias…',
+                busy: collecting,
+                run: () => void handleCollect(),
+              }}
+            >
+              Todavía no hay ediciones. Reúne las noticias de tus medios y canales en una portada.
+            </FrontMessage>
           )
         ) : tab === 'guardadas' ? (
-          <SavedList saved={saved} onUpdate={handleUpdateSaved} onDelete={handleDeleteSaved} />
-        ) : tab === 'personalizar' && profile ? (
+          <SavedList
+            saved={saved}
+            onUpdate={handleUpdateSaved}
+            onDelete={handleDeleteSaved}
+            onOpen={openSaved}
+          />
+        ) : tab === 'historial' ? (
+          <EditionsHistory
+            editions={editions}
+            activeId={activeEdition?.id ?? null}
+            onSelect={handleSelectEdition}
+          />
+        ) : profile ? (
           <CustomizeView
             profile={profile}
             onSave={handleSaveProfile}
@@ -796,62 +736,80 @@ export default function App() {
             onImportOpml={handleImportOpml}
           />
         ) : (
-          <EditionsHistory
-            editions={editions}
-            activeId={activeEdition?.id ?? null}
-            onSelect={handleSelectEdition}
-          />
+          <FrontMessage
+            title="No pudimos cargar tus preferencias"
+            action={{ label: 'Reintentar', busyLabel: 'Cargando…', busy: loading, run: () => void loadAll() }}
+          >
+            Revisa que Radar Editorial siga abierto en tu computador y que estés en la misma red Wi-Fi.
+          </FrontMessage>
         )}
       </main>
 
-      {/* Mobile bottom tab bar */}
-      <nav
-        aria-label="Navegación móvil"
-        className="fixed right-0 bottom-0 left-0 z-30 flex items-center justify-around border-t border-[var(--line)] bg-[var(--paper-elevated)]/95 px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur-md sm:hidden"
-      >
-        {navTabs.map(({ id, label, icon: Icon }) => {
-          const active = tab === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              onClick={() => setTab(id)}
-              className={`flex flex-1 flex-col items-center gap-0.5 rounded-xl py-1 text-[10px] font-semibold transition ${
-                active ? 'text-[var(--accent)]' : 'text-[var(--ink-soft)]'
-              }`}
-            >
-              <Icon className="h-5 w-5" />
-              <span>{id === 'guardadas' && saved.length > 0 ? `${label} (${saved.length})` : label}</span>
-            </button>
-          );
-        })}
-      </nav>
+      <MobileTabBar
+        tab={tab}
+        savedCount={saved.length}
+        menuOpen={menuOpen}
+        onSelectFront={() => selectView('portada')}
+        onSelectTab={selectTab}
+        onSearch={() => setSearchModalOpen(true)}
+        onToggleMenu={() => setMenuOpen((open) => !open)}
+      />
+
+      <AppMenu
+        open={menuOpen}
+        dark={dark}
+        onClose={() => setMenuOpen(false)}
+        onSelectTab={selectTab}
+        onCurate={() => setCurateOpen(true)}
+        onOpenMobile={() => setMobileOpen(true)}
+        onToggleTheme={() => setDark((d) => !d)}
+      />
 
       <ReaderDrawer
         item={readerItem}
         isSaved={readerItem ? savedUrls.has(readerItem.url) : false}
-        onClose={() => setReaderItem(null)}
+        onClose={() => setReader(null)}
         onToggleSave={handleToggleSave}
         onToggleRead={handleToggleRead}
         onFeedback={handleFeedback}
         onSaveHighlight={handleSaveHighlight}
+        onPrev={stepReader(-1)}
+        onNext={stepReader(1)}
+        positionLabel={readerIndex >= 0 ? `${readerIndex + 1} de ${readerQueue.length}` : undefined}
       />
 
       <GlobalSearchModal
         open={searchModalOpen}
         onClose={() => setSearchModalOpen(false)}
-        onOpenItem={(it) => setReaderItem(it)}
-        onOpenSaved={() => setTab('guardadas')}
+        onOpenItem={(it) => openReader(it, [])}
+        onOpenSaved={(article) => {
+          selectTab('guardadas');
+          openSaved(article);
+        }}
       />
 
       <CurateModal open={curateOpen} onClose={() => setCurateOpen(false)} />
       <MobileModal open={mobileOpen} onClose={() => setMobileOpen(false)} />
 
-      {toast && (
-        <div className="fixed right-4 bottom-20 z-50 rounded-xl border border-[var(--line)] bg-[var(--ink)] px-4 py-2.5 text-xs font-semibold text-[var(--paper)] shadow-lg sm:right-5 sm:bottom-5">
-          {toast}
-        </div>
-      )}
+      <div role="status" className="pointer-events-none fixed inset-x-4 bottom-20 z-50 flex justify-center sm:bottom-6">
+        {toast && (
+          <div className="pointer-events-auto flex min-h-11 items-center gap-4 rounded-lg bg-[var(--ink)] px-4 py-2 text-sm font-medium text-[var(--paper)] shadow-lg">
+            {toast.message}
+            {toast.action && (
+              <button
+                type="button"
+                onClick={() => {
+                  toast.action?.run();
+                  setToast(null);
+                }}
+                className="min-h-11 shrink-0 font-semibold underline underline-offset-4"
+              >
+                {toast.action.label}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

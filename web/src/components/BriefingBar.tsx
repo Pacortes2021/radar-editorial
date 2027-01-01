@@ -1,4 +1,3 @@
-import { Zap } from 'lucide-react';
 import type { BriefingBullet, SectionId } from '../../../shared/types';
 import { SECTION_META } from '../lib/sections';
 
@@ -9,56 +8,36 @@ interface BriefingBarProps {
 
 export function BriefingBar({ bullets, onSelectSection }: BriefingBarProps) {
   if (bullets.length === 0) return null;
-
-  const gridCols = bullets.length === 6 ? 'sm:grid-cols-2 lg:grid-cols-3' : 'sm:grid-cols-2 lg:grid-cols-5';
+  const title = bullets.length === 1 ? 'La clave del día' : `Las ${bullets.length} claves en 30 segundos`;
 
   return (
-    <section
-      aria-label={`Las ${bullets.length} claves de hoy`}
-      className="rounded-3xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5 shadow-sm sm:p-6"
-    >
-      <div className="mb-4 flex items-center justify-between gap-2">
-        <div className="inline-flex items-center gap-2">
-          <span className="flex h-6 w-6 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[var(--accent)]">
-            <Zap className="h-3.5 w-3.5" />
-          </span>
-          <h2 className="text-sm font-bold tracking-tight text-[var(--ink)]">
-            Las {bullets.length} claves de hoy en 30 segundos
-          </h2>
-        </div>
-        <span className="hidden text-xs text-[var(--ink-soft)] sm:inline">
-          Haz clic en una clave para ir a esa sección
-        </span>
-      </div>
-
-      <div className={`grid gap-3 ${gridCols}`}>
+    <section aria-labelledby="claves-titulo">
+      <h2 id="claves-titulo" className="font-editorial text-[1.75rem] leading-tight text-[var(--ink)]">
+        {title}
+      </h2>
+      <ul className="mt-2 sm:grid sm:grid-cols-2 sm:gap-x-8 lg:block">
         {bullets.map((b, i) => {
           const meta = SECTION_META[b.section] ?? SECTION_META.actualidad;
           return (
-            <button
-              key={`${b.section}-${i}`}
-              type="button"
-              onClick={() => onSelectSection(b.section)}
-              className="group flex flex-col justify-between rounded-2xl border border-[var(--line)] bg-[var(--paper)] p-3.5 text-left transition hover:border-[var(--accent)] hover:bg-[var(--paper-elevated)]"
-            >
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5">
-                  <span className={`h-2 w-2 rounded-full ${meta.dotClass}`} />
-                  <span className="text-[11px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">
-                    {meta.shortLabel}
-                  </span>
-                </div>
-                <p className="text-xs font-semibold leading-snug text-[var(--ink)] group-hover:text-[var(--accent)]">
+            <li key={`${b.section}-${i}`} className="border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onSelectSection(b.section)}
+                title={`Ir a ${meta.shortLabel}`}
+                className="group block w-full py-2.5 text-left"
+              >
+                <span className="block text-xs font-semibold" style={{ color: meta.color }}>
+                  {meta.shortLabel}
+                </span>
+                <span className="mt-0.5 block text-[15px] leading-snug font-semibold text-[var(--ink)] transition-colors group-hover:text-[var(--accent)]">
                   {b.headline}
-                </p>
-                <p className="text-[11px] leading-relaxed text-[var(--ink-soft)] line-clamp-3">
-                  {b.summary}
-                </p>
-              </div>
-            </button>
+                </span>
+                <span className="mt-0.5 block text-sm leading-snug text-[var(--ink-soft)]">{b.summary}</span>
+              </button>
+            </li>
           );
         })}
-      </div>
+      </ul>
     </section>
   );
 }

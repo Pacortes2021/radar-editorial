@@ -3,19 +3,50 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import express from 'express';
 import { createAccessGuard, loadOrCreateAccessKey } from '../server/access.js';
-import { getTradingSession } from '../server/calendar.js';
-import { cleanText, extractImageUrl, parseFeedXml } from '../server/collectors/rss.js';
-import { computeDailyChange, computeExchangeStatuses, isStaleQuote, toDailyCloses } from '../server/markets.js';
+import { getTradingSession, nextTradingDay } from '../server/calendar.js';
+import { cleanText, collectSingleFeed, extractImageUrl, parseFeedXml } from '../server/collectors/rss.js';
+import {
+  buildHistory,
+  computeDailyChange,
+  computeExchangeStatuses,
+  fetchMarketHistory,
+  fetchMarketQuotes,
+  futuresContractSymbol,
+  isStaleQuote,
+  lookupAndValidateTicker,
+  toDailyCloses,
+} from '../server/markets.js';
 import { exportProfileToOpml, parseOpmlFeeds } from '../server/opml.js';
-import { isPrivateIpAddress, isSafePublicUrl, sanitizeArticleHtml } from '../server/reader.js';
-import { canonicalizeUrl, deduplicateAndScore, overlapCoefficient } from '../server/scoring.js';
+import { ArticleUnreachableError, extractArticle, fetchCleanArticle, sanitizeArticleHtml } from '../server/reader.js';
+import { isPrivateIpAddress, isSafePublicUrl, safeFetch, type SafeFetchOptions } from '../server/safe-fetch.js';
+import { canonicalizeUrl, deduplicateAndScore } from '../server/scoring.js';
 import { DEFAULT_PROFILE, SECTION_ORDER } from '../server/profile.js';
 import { RadarDB } from '../server/db.js';
-import type { RawCollectedItem } from '../shared/types.js';
+import { formatPercent, formatPrice } from '../web/src/lib/markets.js';
+import {
+  arrangeSections,
+  buildFrontPage,
+  describeEditionDay,
+  getSummary,
+  matchesQuery,
+  withoutHidden,
+} from '../web/src/lib/front.js';
+import type {
+  CleanArticle,
+  FeedConfig,
+  MergedCandidate,
+  RadarItem,
+  RawCollectedItem,
+  SectionId,
+} from '../shared/types.js';
+import { tidySnippet } from '../web/src/lib/articleText.js';
+import { composeNotes, mergeNoteText, parseNotes, savedToItem } from '../web/src/lib/savedNotes.js';
+import { matchesAllTerms, matchExcerpt, splitMatches } from '../web/src/lib/textMatch.js';
 
 describe('RSS & YouTube parsing', () => {
   it('decodifica entidades HTML en español, barras y etiquetas', () => {
@@ -64,6 +95,32 @@ describe('RSS & YouTube parsing', () => {
     assert.equal(items.length, 1);
     assert.equal(items[0].mediaType, 'video');
     assert.equal(items[0].videoId, 'dQw4w9WgXcQ');
+  });
+
+  it('filtra URLs de apuestas antes de aplicar el límite de noticias por medio (RedGol)', () => {
+    const spamItems = Array.from({ length: 12 }, (_, i) => `
+      <item>
+        <title>Código promocional casa ${i + 1}</title>
+        <link>https://redgol.cl/apuestas/codigo-promocional-${i + 1}</link>
+        <description>Promo de apuestas.</description>
+      </item>
+    `).join('');
+    const realItems = Array.from({ length: 3 }, (_, i) => `
+      <item>
+        <title>Partido real de Chile ${i + 1}</title>
+        <link>https://redgol.cl/seleccion-chilena/partido-${i + 1}</link>
+        <description>Crónica deportiva real.</description>
+      </item>
+    `).join('');
+    const xml = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>RedGol</title>${spamItems}${realItems}</channel></rss>`;
+    const items = parseFeedXml(
+      xml,
+      { id: 'redgol', name: 'RedGol', url: 'https://redgol.cl/rss/feed.xml', section: 'entretenimiento', enabled: true },
+      10,
+    );
+    assert.equal(items.length, 3);
+    assert.ok(items.every((it) => !it.url.includes('/apuestas/')));
+    assert.equal(items[0].title, 'Partido real de Chile 1');
   });
 });
 
@@ -130,11 +187,12 @@ describe('Reader security & sanitization', () => {
 
   it('limpia scripts/estilos/iframes y resuelve URLs relativas', () => {
     const { html, text } = sanitizeArticleHtml(
-      '<div><script>alert(1)</script><p onclick="bad()">Hola <a href="/nota">enlace</a></p><img src="/foto.jpg" onerror="x()"/></div>',
+      '<div><script>alert(1)</script><p onclick="bad()">Hola <a href="/nota">enlace</a><br onclick="x()"></p><img src="/foto.jpg" onerror="x()"/></div>',
       'https://ejemplo.cl/base/',
     );
     assert.ok(!html.includes('<script'));
     assert.ok(!html.includes('onclick'));
+    assert.ok(html.includes('<br>'));
     assert.ok(html.includes('href="https://ejemplo.cl/nota"'));
     assert.ok(html.includes('src="https://ejemplo.cl/foto.jpg"'));
     assert.equal(text, 'Hola enlace');
@@ -327,7 +385,6 @@ describe('Wave 4: clustering, horarios de bolsa, SSRF IPv6, OPML, búsqueda y ci
     assert.equal(merged.sources[1].articleTitle, 'Banco Central mantiene tasa de interés en Chile');
     assert.equal('articleTitle' in sourceA, false);
     assert.equal('articleTitle' in sourceB, false);
-    assert.equal(overlapCoefficient(new Set(), new Set(['a'])), 0);
   });
 
   it('calcula estado de Wall Street y Santiago (lunes 11:00 NY abierta vs sábado cerrada)', () => {
@@ -475,13 +532,477 @@ describe('Wave 4: clustering, horarios de bolsa, SSRF IPv6, OPML, búsqueda y ci
       assert.equal(results.saved.length, 1);
       assert.equal(results.saved[0].title, 'Informe sobre cobre');
 
-      // Verifica escape de % en LIKE
+      // Los signos no cuentan, solo letras y números
       const literal = db.searchAll('100%');
       assert.equal(literal.items.length, 1);
-      assert.equal(db.searchAll('100_').items.length, 0);
+      assert.equal(db.searchAll('%_').items.length, 0);
     } finally {
       db.close();
     }
+  });
+});
+
+describe('Descargas seguras', () => {
+  type Handler = (req: http.IncomingMessage, res: http.ServerResponse) => void;
+  const allowLocalServer = { isBlockedAddress: (ip: string) => ip !== '127.0.0.1' && isPrivateIpAddress(ip) };
+
+  /** DNS simulado: cada nombre responde las direcciones indicadas. */
+  const fakeDns = (hosts: Record<string, string[]>) =>
+    ((host: string, _options: unknown, callback: (err: Error | null, found: Array<{ address: string; family: number }>) => void) => {
+      const found = (hosts[host] ?? []).map((address) => ({ address, family: address.includes(':') ? 6 : 4 }));
+      callback(found.length > 0 ? null : new Error('ENOTFOUND'), found);
+    }) as unknown as SafeFetchOptions['lookup'];
+
+  async function withSite(handler: Handler, run: (port: number, hits: () => number) => Promise<void>): Promise<void> {
+    let hits = 0;
+    const server = http.createServer((req, res) => {
+      hits += 1;
+      handler(req, res);
+    });
+    server.listen(0, '127.0.0.1');
+    await new Promise((resolve) => server.once('listening', resolve));
+    try {
+      await run((server.address() as AddressInfo).port, () => hits);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+
+  const feed = (url: string): FeedConfig => ({ id: 'x', name: 'X', url, section: 'actualidad', enabled: true });
+
+  it('no toma el logo de Google News como foto de la noticia', () => {
+    const page = '<html><head><meta property="og:image" content="/foto.jpg"></head><body></body></html>';
+    assert.equal(extractArticle(page, 'https://news.google.com/rss/articles/x').imageUrl, null);
+    assert.equal(extractArticle(page, 'https://medio.cl/nota').imageUrl, 'https://medio.cl/foto.jpg');
+  });
+
+  it('un corte de red no se confunde con un medio que bloquea la lectura', async () => {
+    const noDns = { lookup: fakeDns({}) };
+    await assert.rejects(fetchCleanArticle('https://medio.example/nota', noDns), ArticleUnreachableError);
+  });
+
+  it('reconoce redes reservadas e IPv4 privadas escondidas en IPv6', () => {
+    for (const ip of [
+      '198.18.0.1', '198.19.255.255', '192.0.0.8', '224.0.0.1', '240.0.0.1', '255.255.255.255',
+      '::127.0.0.1', '::7f00:1', '0:0:0:0:0:0:0:1', '64:ff9b::127.0.0.1', '64:ff9b::a00:1',
+      '2002:7f00:1::', '2002:c0a8:10a::1', 'ff02::1', 'ffff::1', 'no-es-una-ip', '',
+    ]) {
+      assert.equal(isPrivateIpAddress(ip), true, ip);
+    }
+    for (const ip of ['198.17.0.1', '198.20.0.1', '192.0.1.1', '223.255.255.1', '64:ff9b::808:808', '2002:808:808::1', '2800:3f0::1']) {
+      assert.equal(isPrivateIpAddress(ip), false, ip);
+    }
+    for (const url of ['http://2130706433/', 'http://0x7f.1/', 'http://[::127.0.0.1]/', 'http://app.localhost/', 'http://localhost./']) {
+      assert.equal(isSafePublicUrl(url), false, url);
+    }
+  });
+
+  it('no se conecta si el dominio apunta a este computador o a la red local', async () => {
+    await withSite(
+      (_req, res) => res.end('secreto'),
+      async (port, hits) => {
+        const lookup = fakeDns({
+          'trampa.example': ['127.0.0.1'],
+          'mixta.example': ['93.184.216.34', '127.0.0.1'],
+          'mapeada.example': ['::ffff:127.0.0.1'],
+        });
+        for (const host of ['trampa.example', 'mixta.example', 'mapeada.example', '127.0.0.1', '[::1]', 'localhost']) {
+          const url = `http://${host}:${port}/`;
+          await assert.rejects(safeFetch(url, { lookup }), { reason: 'unsafe-address' }, url);
+          assert.equal((await collectSingleFeed(feed(url), 10, { lookup })).status.ok, false);
+          const article = await fetchCleanArticle(url, { lookup });
+          assert.equal(article.blocked, true);
+          assert.match(article.blockedReason ?? '', /no es accesible/);
+        }
+        assert.equal(hits(), 0);
+      },
+    );
+  });
+
+  it('revisa también cada redirección', async () => {
+    const targets: Record<string, string> = {
+      '/ip': 'http://10.0.0.1/',
+      '/nombre': 'http://interno.example/',
+      '/archivo': 'file:///etc/passwd',
+      '/bucle': '/bucle',
+      '/ok': '/final',
+    };
+    await withSite(
+      (req, res) => {
+        const location = targets[req.url ?? ''];
+        if (location) res.writeHead(302, { Location: location }).end();
+        else res.end('llegaste');
+      },
+      async (port) => {
+        const options = { ...allowLocalServer, lookup: fakeDns({ 'interno.example': ['10.0.0.9'] }) };
+        const get = (target: string) => safeFetch(`http://127.0.0.1:${port}${target}`, options);
+        await assert.rejects(get('/ip'), { reason: 'unsafe-redirect' });
+        await assert.rejects(get('/nombre'), { reason: 'unsafe-address' });
+        await assert.rejects(get('/archivo'), { reason: 'unsafe-redirect' });
+        await assert.rejects(get('/bucle'), { reason: 'too-many-redirects' });
+        const final = await get('/ok');
+        assert.equal(final.text, 'llegaste');
+        assert.equal(final.url, `http://127.0.0.1:${port}/final`);
+      },
+    );
+  });
+
+  it('lee páginas comprimidas y corta cerca de 3 MB ya descomprimidos', async () => {
+    const small = '<p>Señal ñandú</p>';
+    const pages: Record<string, [string, Buffer]> = {
+      '/gzip': ['gzip', zlib.gzipSync(small)],
+      '/br': ['br', zlib.brotliCompressSync(small)],
+      '/deflate': ['deflate', zlib.deflateSync(small)],
+      '/deflate-raw': ['deflate', zlib.deflateRawSync(small)],
+      '/bomba': ['gzip', zlib.gzipSync('a'.repeat(30_000_000))],
+      '/rara': ['otra', Buffer.from(small)],
+    };
+    await withSite(
+      (req, res) => {
+        const [encoding, body] = pages[req.url ?? ''];
+        res.writeHead(200, { 'Content-Encoding': encoding }).end(body);
+      },
+      async (port) => {
+        const get = (target: string) => safeFetch(`http://127.0.0.1:${port}${target}`, allowLocalServer);
+        for (const target of ['/gzip', '/br', '/deflate', '/deflate-raw']) {
+          const page = await get(target);
+          assert.equal(page.text, small, target);
+          assert.equal(page.truncated, false);
+        }
+        const bomb = await get('/bomba');
+        assert.equal(bomb.text.length, 3_000_000);
+        assert.equal(bomb.truncated, true);
+        await assert.rejects(get('/rara'), { reason: 'bad-response' });
+      },
+    );
+  });
+
+  it('abandona un sitio que no termina de responder', async () => {
+    await withSite(
+      (_req, res) => {
+        res.write('empiezo y no termino');
+      },
+      async (port) => {
+        const options = { ...allowLocalServer, timeoutMs: 150 };
+        await assert.rejects(safeFetch(`http://127.0.0.1:${port}/`, options), { reason: 'timeout' });
+      },
+    );
+  });
+
+  it('aprovecha las noticias completas de una fuente demasiado grande', async () => {
+    const entry = (n: number, text: string) =>
+      `<item><title>Noticia ${n}</title><link>https://ejemplo.cl/${n}</link><description><![CDATA[${text}]]></description></item>`;
+    const xml = `<rss><channel>${entry(1, 'Hola')}${entry(2, 'Chao')}${entry(3, '<'.repeat(4_000_000))}</channel></rss>`;
+    await withSite(
+      (_req, res) => res.writeHead(200, { 'Content-Encoding': 'gzip' }).end(zlib.gzipSync(xml)),
+      async (port) => {
+        const { items } = await collectSingleFeed(feed(`http://127.0.0.1:${port}/`), 10, allowLocalServer);
+        assert.deepEqual(items.map((i) => [i.title, i.snippet]), [['Noticia 1', 'Hola'], ['Noticia 2', 'Chao']]);
+      },
+    );
+  });
+
+  it('una página pesada no detiene el servidor mientras se procesa', async () => {
+    const page = (body: string) => `<html><head><title>Nota</title></head><body><article>${body}</article></body></html>`;
+    const text = '<p>La economía chilena creció más de lo esperado, según el informe publicado hoy.</p>';
+    await withSite(
+      (req, res) => res.end(req.url === '/pesada' ? page('<li><a href="/x">Enlace de menú</a></li>'.repeat(6_000)) : page(text.repeat(20))),
+      async (port) => {
+        const get = (target: string) => fetchCleanArticle(`http://127.0.0.1:${port}${target}`, allowLocalServer);
+        let ticks = 0;
+        const clock = setInterval(() => (ticks += 1), 10);
+        const [heavy, normal] = await Promise.all([get('/pesada'), get('/normal')]);
+        clearInterval(clock);
+        assert.ok(ticks > 10, `el reloj del servidor avanzó ${ticks} veces`);
+        assert.equal(heavy.title, 'Nota');
+        assert.equal(normal.blocked, false);
+        assert.ok(normal.wordCount > 200);
+      },
+    );
+  });
+
+  it('reintenta los artículos bloqueados después de una hora y nunca pierde una copia buena', () => {
+    const db = new RadarDB(':memory:');
+    try {
+      const now = Date.now();
+      const article = (title: string, blocked: boolean, minutesAgo: number): CleanArticle => ({
+        canonicalUrl: 'https://ejemplo.cl/nota',
+        title,
+        byline: null,
+        siteName: null,
+        imageUrl: null,
+        contentHtml: blocked ? '' : '<p>Texto</p>',
+        wordCount: blocked ? 0 : 100,
+        readingMinutes: 1,
+        blocked,
+        blockedReason: blocked ? 'No abrió' : null,
+        fetchedAt: new Date(now - minutesAgo * 60_000).toISOString(),
+      });
+      const cached = () => db.getCachedArticle('https://ejemplo.cl/nota', now);
+
+      db.saveCachedArticle(article('Falló hace poco', true, 59));
+      assert.equal(cached()?.title, 'Falló hace poco');
+      db.saveCachedArticle(article('Falló hace rato', true, 61));
+      assert.equal(cached(), null);
+
+      db.saveCachedArticle(article('Copia buena', false, 60 * 24 * 30));
+      assert.equal(cached()?.title, 'Copia buena');
+      assert.equal(db.saveCachedArticle(article('Falló al actualizar', true, 0)).title, 'Copia buena');
+      assert.equal(cached()?.blocked, false);
+      assert.equal(db.saveCachedArticle(article('Copia nueva', false, 0)).title, 'Copia nueva');
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('Búsqueda sin tildes y por palabras', () => {
+  const candidate = (slug: string, title: string, extra: Partial<MergedCandidate> = {}): MergedCandidate => ({
+    canonicalUrl: `https://ejemplo.cl/${slug}`,
+    url: `https://ejemplo.cl/${slug}`,
+    title,
+    rawSnippet: '',
+    imageUrl: null,
+    section: 'economia',
+    mediaType: 'article',
+    videoId: null,
+    sources: [],
+    ruleScore: 5,
+    matchedInterests: [],
+    matchedMuted: [],
+    ...extra,
+  });
+  const titles = (db: RadarDB, query: string) => db.searchAll(query).items.map((i) => i.titleEs ?? i.title);
+
+  it('ignora tildes, mayúsculas y el orden de las palabras, y acepta palabras a medio escribir', () => {
+    const db = new RadarDB(':memory:');
+    try {
+      db.createCollectedEdition([
+        candidate('ipc', 'La inflación en Chile sube', { matchedInterests: ['economía'] }),
+        candidate('sp', 'El S&P 500 cierra en rojo'),
+        candidate('cameron', 'James Cameron y los 500 millones que sí pudo gastar'),
+      ]);
+      const ipc = ['La inflación en Chile sube'];
+      for (const query of ['inflacion', 'INFLACIÓN', 'inflacio\u0301n', 'chile inflación', 'infla', 'economia chile']) {
+        assert.deepEqual(titles(db, query), ipc, query);
+      }
+      assert.deepEqual(titles(db, 's&p 500'), ['El S&P 500 cierra en rojo']);
+      assert.deepEqual(titles(db, 'inflación Perú'), []);
+      for (const query of ['¿?', '""', '" OR "', "'; --", 'NEAR(', 'title:chile', '-chile*']) {
+        assert.doesNotThrow(() => db.searchAll(query), query);
+      }
+      assert.deepEqual(db.searchAll('¿?'), { query: '¿?', items: [], saved: [] });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('pone primero las coincidencias en el título y luego lo más reciente, sin repetir noticias', () => {
+    const db = new RadarDB(':memory:');
+    try {
+      const old = db.createCollectedEdition([candidate('a', 'Litio: la apuesta antigua'), candidate('b', 'Otra de litio')]);
+      db.db.prepare("UPDATE editions SET created_at = '2026-01-01T00:00:00Z' WHERE id = ?").run(old.id);
+      db.createCollectedEdition([
+        candidate('c', 'Minería en el norte', { rawSnippet: 'Crece la producción de litio.', ruleScore: 9 }),
+        candidate('b', 'Otra de litio'),
+      ]);
+      assert.deepEqual(titles(db, 'litio'), ['Otra de litio', 'Litio: la apuesta antigua', 'Minería en el norte']);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('mantiene el índice al curar una edición, editar notas y borrar', () => {
+    const db = new RadarDB(':memory:');
+    try {
+      const edition = db.createCollectedEdition([candidate('fed', 'Fed holds rates steady')]);
+      db.applyCuratedEdition({
+        editionId: edition.id,
+        title: 'Edición curada',
+        summary_intro: '',
+        briefing_bullets: [],
+        items: [
+          {
+            canonicalUrl: 'https://ejemplo.cl/fed',
+            title_es: 'La Reserva Federal mantiene las tasas',
+            summary_simple_es: 'El crédito seguirá igual de caro.',
+            why_it_matters_es: '',
+            ai_score: 8,
+          },
+        ],
+      });
+      assert.equal(db.searchAll('credito reserva').items.length, 1);
+
+      const saved = db.addSaved({ title: 'Guía de pensiones', url: 'https://ejemplo.cl/guia', notes: 'Leer el jueves' });
+      assert.equal(db.searchAll('guia jueves').saved.length, 1);
+      db.updateSaved(saved.id, { notes: 'Comentar en la reunión' });
+      assert.equal(db.searchAll('jueves').saved.length, 0);
+      assert.equal(db.searchAll('reunion').saved.length, 1);
+      db.deleteSaved(saved.id);
+      assert.equal(db.searchAll('pensiones').saved.length, 0);
+
+      // Borrar la edición borra sus noticias en cascada, y también su rastro en el índice.
+      db.db.prepare('DELETE FROM editions WHERE id = ?').run(edition.id);
+      const left = db.db.prepare("SELECT COUNT(*) AS n FROM items_fts WHERE items_fts MATCH 'reserva'").get();
+      assert.equal(Number(left?.n), 0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('indexa una base que ya existía y repara el índice si dejó de calzar', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-indice-'));
+    const file = path.join(dir, 'radar.db');
+    try {
+      let db = new RadarDB(file);
+      db.createCollectedEdition([candidate('uno', 'Elección en Ñuñoa'), candidate('dos', 'Sequía en Coquimbo')]);
+      db.addSaved({ title: 'Cómo ahorrar energía', url: 'https://ejemplo.cl/energia' });
+      // Así eran las bases antes del índice.
+      for (const table of ['items_fts', 'saved_articles_fts']) {
+        for (const event of ['insert', 'delete', 'update']) db.db.exec(`DROP TRIGGER ${table}_${event}`);
+        db.db.exec(`DROP TABLE ${table}`);
+      }
+      db.close();
+
+      db = new RadarDB(file);
+      assert.deepEqual(titles(db, 'eleccion nunoa'), ['Elección en Ñuñoa']);
+      assert.equal(db.searchAll('energia').saved.length, 1);
+      db.db.exec('UPDATE items SET rowid = rowid + 100');
+      db.close();
+
+      db = new RadarDB(file);
+      assert.deepEqual(titles(db, 'sequia'), ['Sequía en Coquimbo']);
+      db.close();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Agrupación de noticias del mismo hecho', () => {
+  const now = Date.now();
+  let serial = 0;
+  const note = (title: string, outlet: string, extra: Partial<RawCollectedItem> = {}): RawCollectedItem => {
+    serial += 1;
+    const url = extra.url ?? `https://${outlet.toLowerCase().replace(/\W/g, '')}.cl/nota-${serial}`;
+    return {
+      url,
+      title,
+      snippet: '',
+      imageUrl: null,
+      section: 'economia',
+      mediaType: 'article',
+      videoId: null,
+      publishedAt: new Date(now - serial * 60_000).toISOString(),
+      source: { feedId: outlet, label: outlet, url, section: 'economia' },
+      ...extra,
+    };
+  };
+  const group = (...items: RawCollectedItem[]) => deduplicateAndScore(items, DEFAULT_PROFILE, now);
+
+  it('une el mismo hecho contado por medios distintos', () => {
+    const pairs = [
+      [
+        'Trump golpea el corazón exportador de Chile: impuso arancel del 15% al cobre refinado desde este 1 de enero',
+        'Trump anuncia arancel del 15 % a las importaciones de cobre',
+      ],
+      [
+        'Los Bronces: diputados indagarán episodio de contaminación del Mapocho durante gobierno de Boric',
+        'Diputados investigarán la contaminación del Mapocho vinculada a Los Bronces durante el gobierno de Boric',
+      ],
+      [
+        'Tras pago de caución de $ 20 millones: Martín de los Santos abandona Santiago 1 y vuelve a arresto domiciliario total',
+        'Martín de los Santos sale nuevamente de Santiago 1 tras pagar caución de $20 millones y queda con arresto domiciliario total',
+      ],
+      [
+        'Codelco y SQM firman acuerdo para explotar litio en el salar de Atacama',
+        'SQM y Codelco cierran acuerdo para explotar el litio del salar de Atacama',
+      ],
+    ];
+    for (const [a, b] of pairs) {
+      const merged = group(note(a, 'Medio Uno'), note(b, 'Medio Dos'));
+      assert.equal(merged.length, 1, `${a} / ${b}`);
+      assert.deepEqual(merged[0].sources.map((s) => s.articleTitle), [a, b]);
+    }
+  });
+
+  it('no une noticias parecidas que cuentan hechos distintos', () => {
+    const pairs = [
+      // Mismo tema, otro hecho
+      [
+        'Anglo American anuncia fondo de US$100 millones tras derrame de Los Bronces',
+        'Anglo American suma a René Aguilar para abordar los impactos ambientales de los derrames de Los Bronces',
+      ],
+      ['Trump anuncia arancel del 15 % a las importaciones de cobre', 'Chile responde a nuevo arancel de Trump al cobre'],
+      [
+        'Banco Central sube la tasa de interés a 4,75%',
+        'Dólar se desploma tras la sorpresiva alza de la tasa de interés del Banco Central',
+      ],
+      // Otra empresa o institución
+      [
+        'Nvidia supera expectativas de ganancias gracias a la demanda de centros de datos',
+        'Micron supera expectativas de ganancias gracias a la demanda de centros de datos',
+      ],
+      ['Banco Central mantiene la tasa de interés en enero', 'Banco Central Europeo mantiene la tasa de interés en enero'],
+      // Dirección opuesta
+      ['Banco Central sube la tasa de interés y sorprende al mercado', 'Banco Central mantiene la tasa de interés y sorprende al mercado'],
+      ['Producción industrial sube en noviembre según el INE', 'Producción industrial cae en noviembre según el INE'],
+      // Porcentajes que no calzan
+      [
+        'Inflación de diciembre sube 0,3% y supera expectativas del consenso',
+        'Inflación de diciembre sube 0,6% y supera expectativas del consenso',
+      ],
+    ];
+    for (const [a, b] of pairs) {
+      assert.equal(group(note(a, 'Medio Uno'), note(b, 'Medio Dos')).length, 2, `${a} / ${b}`);
+    }
+  });
+
+  it('dentro de un mismo medio solo une la misma nota vuelta a publicar', () => {
+    const ark = [
+      'ARK de Cathie Wood vende acciones de Amazon y compra Bullish y Coinbase',
+      'ARK de Cathie Wood vende acciones de Tesla en plena desinversión',
+    ];
+    assert.equal(group(...ark.map((t) => note(t, 'Investing'))).length, 2);
+    // Distinto nombre de fuente, pero el mismo sitio
+    assert.equal(
+      group(
+        note(ark[0], 'Investing Bolsa', { url: 'https://es.investing.com/1' }),
+        note(ark[1], 'Investing Ganancias', { url: 'https://es.investing.com/2' }),
+      ).length,
+      2,
+    );
+    assert.equal(
+      group(
+        note('Precio del dólar hoy en Chile: a cuánto cerró este 31 de diciembre', 'Medio Uno'),
+        note('Precio del dólar hoy en Chile: a cuánto cerró este 30 de diciembre', 'Medio Uno'),
+      ).length,
+      2,
+    );
+    assert.equal(
+      group(
+        note('Kast expulsó en 2026 a 2.306 extranjeros, el 0,77% de los 300 mil que prometió', 'Cooperativa'),
+        note('Kast expulsó este 2026 a 2.306 extranjeros, el 0,77% de los 300 mil que prometió', 'Cooperativa'),
+      ).length,
+      1,
+    );
+  });
+
+  it('elige el grupo más parecido, no el primero, y reconoce el enlace de una nota ya unida', () => {
+    const first = 'Corte revoca arresto domiciliario de Martín de los Santos por agresión a conserje';
+    const second = 'Corte revoca arresto domiciliario de Martín de los Santos y ordena su regreso a prisión preventiva';
+    const third = 'Corte de Apelaciones revoca arresto domiciliario de Martín de los Santos y ordena regreso a prisión preventiva';
+    const repeated = { url: 'https://tercero.cl/misma-nota' };
+    // El mismo medio publicó las dos primeras, así que quedan separadas.
+    const merged = group(
+      note(first, 'Medio Uno'),
+      note(second, 'Medio Uno'),
+      note(third, 'Medio Dos', repeated),
+      note('Titular cambiado más tarde', 'Medio Dos', repeated),
+    );
+    assert.equal(merged.length, 2);
+    assert.deepEqual(merged.find((m) => m.sources.length === 2)?.sources.map((s) => s.articleTitle), [second, third]);
   });
 });
 
@@ -634,5 +1155,330 @@ describe('Acceso a la API en la red local', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Bolsa: fuente de datos, último precio bueno e historia', () => {
+  type FakeChart = { meta: Record<string, unknown>; timestamp?: number[]; close?: Array<number | null> };
+
+  /** Reemplaza a Yahoo mientras dura la prueba: recibe el símbolo y los parámetros pedidos. */
+  const withYahoo = async (
+    answer: (symbol: string, params: URLSearchParams) => FakeChart | number,
+    run: () => Promise<void>,
+  ): Promise<void> => {
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = new URL(String(input));
+      const result = answer(decodeURIComponent(url.pathname.split('/').at(-1) ?? ''), url.searchParams);
+      if (typeof result === 'number') return new Response('{}', { status: result });
+      const { meta, timestamp, close } = result;
+      return Response.json({ chart: { result: [{ meta, timestamp, indicators: { quote: [{ close }] } }] } });
+    }) as typeof fetch;
+    try {
+      await run();
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  };
+  const seconds = (ms: number) => Math.floor(ms / 1000);
+  const DAY = 86_400_000;
+
+  it('compara el cobre con el cierre del mismo contrato y no con el del que vence antes', async () => {
+    assert.equal(futuresContractSymbol('HG=F', 'Copper Mar 27', 'CMX'), 'HGH27.CMX');
+    assert.equal(futuresContractSymbol('ZC=F', 'Corn Futures,Mar-2027', 'CBT'), 'ZCH27.CBT');
+    assert.equal(futuresContractSymbol('BZ=F', 'Brent Crude Oil Last Day Financ', 'NYM'), null);
+    assert.equal(futuresContractSymbol('AAPL', 'Apple Mar 27', 'CMX'), null);
+
+    const now = Date.now();
+    const meta = { shortName: 'Copper Mar 27', exchangeName: 'CMX', regularMarketPrice: 6.026, regularMarketTime: seconds(now) };
+    await withYahoo(
+      (symbol) => ({
+        meta,
+        timestamp: [seconds(now - DAY), seconds(now)],
+        close: symbol === 'HGH27.CMX' ? [5.4795, 6.031] : [5.4325, 5.9815],
+      }),
+      async () => {
+        const { quotes } = await fetchMarketQuotes([{ symbol: 'HG=F', label: 'Cobre', group: 'indices' }], true);
+        assert.equal(quotes[0].changePercent, 9.97);
+      },
+    );
+  });
+
+  it('cuenta lo transado en futuros desde las 18:00 de Nueva York como parte del día siguiente', () => {
+    const at = (iso: string) => Date.parse(iso) / 1000;
+    const timestamps = [at('2026-12-30T21:00:00Z'), at('2026-12-31T04:00:00Z'), at('2026-12-31T21:00:00Z')];
+    assert.deepEqual(toDailyCloses(timestamps, [5.51, 6.465, 6.026], 'America/New_York', 6 * 3_600_000), [
+      { date: '2026-12-30', close: 5.51 },
+      { date: '2026-12-31', close: 6.026 },
+    ]);
+  });
+
+  it('pide el IPSA a su símbolo vigente sin cambiar el que está en la lista', async () => {
+    const asked: string[] = [];
+    await withYahoo(
+      (symbol) => {
+        asked.push(symbol);
+        return { meta: { regularMarketPrice: 10596.39, regularMarketTime: seconds(Date.now()) } };
+      },
+      async () => {
+        const { quotes } = await fetchMarketQuotes([{ symbol: 'SPIPSA.SN', label: 'IPSA', group: 'indices' }], true);
+        assert.deepEqual(asked, ['MXIPSAGC.SN']);
+        assert.equal(quotes[0].symbol, 'SPIPSA.SN');
+        assert.equal(quotes[0].stale, false);
+      },
+    );
+  });
+
+  it('conserva el último precio bueno con su hora cuando Yahoo falla', async () => {
+    const list = [
+      { symbol: 'PRUEBA', label: 'Prueba', group: 'ny' as const },
+      { symbol: 'NUNCA', label: 'Nunca', group: 'ny' as const },
+    ];
+    const now = Date.now();
+    let fails = false;
+    await withYahoo(
+      (symbol) =>
+        fails || symbol === 'NUNCA'
+          ? 404
+          : {
+              meta: { regularMarketPrice: 102, regularMarketTime: seconds(now) },
+              timestamp: [seconds(now - DAY), seconds(now)],
+              close: [100, 102],
+            },
+      async () => {
+        const before = (await fetchMarketQuotes(list, true)).quotes;
+        assert.equal(before[0].price, 102);
+        assert.equal(before[0].keptFrom, undefined);
+
+        fails = true;
+        const [kept, never] = (await fetchMarketQuotes(list, true)).quotes;
+        assert.equal(kept.price, 102);
+        assert.equal(kept.changePercent, 2);
+        assert.equal(kept.ok, true);
+        assert.ok(Math.abs(Date.parse(kept.keptFrom ?? '') - now) < 5000);
+        // Sin un precio anterior no se inventa nada.
+        assert.equal(never.ok, false);
+        assert.equal(never.price, null);
+
+        fails = false;
+        assert.equal((await fetchMarketQuotes(list, true)).quotes[0].keptFrom, undefined);
+      },
+    );
+  });
+
+  it('mide el período desde el último cierre anterior y avisa si faltan datos', () => {
+    const bar = (date: string, price: number) => ({ at: date, date, price });
+    const week = buildHistory([bar('2026-12-23', 90), bar('2026-12-24', 100), bar('2026-12-28', 103), bar('2026-12-30', 110)], '1w', '2027-01-01');
+    assert.equal(week.from, '2026-12-25');
+    assert.deepEqual(week.points.map((p) => p.at), ['2026-12-24', '2026-12-28', '2026-12-30']);
+    assert.equal(week.changePercent, 10);
+    assert.equal(week.note, null);
+
+    // Serie que empieza tarde y termina antes: se dibuja lo que hay y se dice.
+    const partial = buildHistory([bar('2026-07-20', 10805), bar('2026-08-31', 11315)], '1y', '2027-01-01');
+    assert.equal(partial.points.length, 2);
+    assert.match(partial.note ?? '', /desde el 20 de julio de 2026.*después del 31 de agosto de 2026/);
+
+    // Un precio de hace meses no sirve como inicio de la última semana.
+    const stale = buildHistory([bar('2026-08-28', 11300), bar('2026-08-31', 11315)], '1w', '2027-01-01');
+    assert.deepEqual(stale.points, []);
+    assert.equal(stale.changePercent, null);
+
+    assert.equal(buildHistory([], '1m', '2027-03-31').from, '2027-02-28');
+  });
+
+  it('usa barras por hora para la historia de Santiago y sirve la copia en memoria', async () => {
+    const intervals: Array<string | null> = [];
+    const now = Date.now();
+    await withYahoo(
+      (_symbol, params) => {
+        intervals.push(params.get('interval'));
+        return {
+          meta: { exchangeTimezoneName: 'America/Santiago' },
+          timestamp: [seconds(now - 3 * DAY), seconds(now - 2 * DAY), seconds(now - DAY)],
+          close: [1541, null, 1553],
+        };
+      },
+      async () => {
+        const first = await fetchMarketHistory('CENCOSUD.SN', '1m');
+        assert.equal(first.points.length, 2);
+        assert.equal(await fetchMarketHistory('CENCOSUD.SN', '1m'), first);
+        await fetchMarketHistory('AAPL', '1m');
+        assert.deepEqual(intervals, ['1h', '1d']);
+      },
+    );
+  });
+
+  it('distingue un código inexistente de una caída de Yahoo', async () => {
+    await withYahoo(() => 404, async () => {
+      await assert.rejects(lookupAndValidateTicker('zzzz'), /No encontramos "ZZZZ"/);
+      await assert.rejects(lookupAndValidateTicker('$$'), /no parece un código/);
+      await assert.rejects(lookupAndValidateTicker('  '), /Escribe el código/);
+    });
+    await withYahoo(() => 503, async () => {
+      await assert.rejects(lookupAndValidateTicker('AMD'), /no responde en este momento/);
+    });
+  });
+
+  it('dice cuándo vuelve a abrir cada bolsa', () => {
+    assert.equal(nextTradingDay('ny', '2026-12-31'), '2027-01-04');
+    assert.equal(nextTradingDay('santiago', '2026-12-30'), '2027-01-04');
+    const opensOn = (iso: string) => computeExchangeStatuses(Date.parse(iso)).map((s) => s.opensOn);
+    assert.deepEqual(opensOn('2027-01-01T16:00:00Z'), ['2027-01-04', '2027-01-04']);
+    assert.deepEqual(opensOn('2027-01-04T11:00:00Z'), ['2027-01-04', '2027-01-04']); // antes de abrir
+    assert.deepEqual(opensOn('2027-01-04T22:00:00Z'), ['2027-01-05', '2027-01-05']); // después del cierre
+  });
+
+  it('escribe precios y cambios en formato chileno', () => {
+    assert.equal(formatPrice(1234.5, 'USD', 'NVDA'), 'US$1.234,50');
+    assert.equal(formatPrice(48700, 'CLP', 'SQM-B.SN'), '$48.700');
+    assert.equal(formatPrice(189.7, 'CLP', 'CHILE.SN'), '$189,7');
+    assert.equal(formatPrice(7265.61, 'USD', '^GSPC'), '7.265,6');
+    assert.equal(formatPrice(null, 'USD', 'NVDA'), '—');
+    assert.deepEqual([9.97, -0.9, 0].map(formatPercent), ['+9,97%', '−0,90%', '0,00%']);
+  });
+});
+
+describe('Portada', () => {
+  const makeItem = (id: string, section: SectionId, extra: Partial<RadarItem> = {}): RadarItem => ({
+    id,
+    editionId: 'e1',
+    section,
+    canonicalUrl: `https://medio.cl/${id}`,
+    url: `https://medio.cl/${id}`,
+    title: `Noticia ${id}`,
+    titleEs: null,
+    imageUrl: null,
+    sources: [{ feedId: 'f', label: 'Cooperativa', url: `https://medio.cl/${id}`, section }],
+    rawSnippet: '',
+    summarySimpleEs: null,
+    whyItMattersEs: null,
+    keyTakeawayEs: null,
+    tags: [],
+    ruleScore: 5,
+    aiScore: null,
+    finalScore: 5,
+    isFeatured: false,
+    isRead: false,
+    mediaType: 'article',
+    videoId: null,
+    readingMinutes: 1,
+    publishedAt: null,
+    createdAt: '2027-01-01T00:00:00.000Z',
+    ...extra,
+  });
+  const ids = (items: RadarItem[]) => items.map((it) => it.id);
+
+  it('arma la portada en el orden en que se ve, sin repetir la principal', () => {
+    const items = [
+      makeItem('e1', 'economia'),
+      makeItem('a1', 'actualidad', { isFeatured: true }),
+      makeItem('a2', 'actualidad'),
+      makeItem('a3', 'actualidad'),
+      makeItem('a4', 'actualidad'),
+      makeItem('e2', 'economia'),
+    ];
+    const front = buildFrontPage(items, SECTION_ORDER, 2);
+    assert.equal(front.hero?.id, 'a1');
+    assert.deepEqual(ids(front.items), ['a1', 'a2', 'a3', 'e1', 'e2']);
+    assert.equal(front.sections[0].total, 4);
+  });
+
+  it('leer no cambia qué noticias forman la portada, y ocultar no trae reemplazos', () => {
+    const items = ['a1', 'a2', 'a3', 'a4', 'a5'].map((id) => makeItem(id, 'actualidad'));
+    const before = buildFrontPage(items, SECTION_ORDER, 3);
+    const after = buildFrontPage(items.map((it) => ({ ...it, isRead: it.id !== 'a4' })), SECTION_ORDER, 3);
+    assert.deepEqual(ids(after.items), ids(before.items));
+    const visible = withoutHidden(before, new Set(['a1', 'a3']));
+    assert.equal(visible.hero?.id, 'a2');
+    assert.deepEqual(ids(visible.items), ['a2', 'a4']);
+    assert.deepEqual(visible.sections.map((s) => ids(s.items)), [['a4']]);
+    assert.equal(withoutHidden(before, new Set(ids(before.items))).hero, null);
+  });
+
+  it('sin destacada elegida, abre con foto si una de las mejores la trae', () => {
+    const items = [makeItem('a', 'actualidad'), makeItem('b', 'bolsa', { imageUrl: 'https://medio.cl/b.jpg' })];
+    assert.equal(buildFrontPage(items, SECTION_ORDER, 3).hero?.id, 'b');
+    assert.equal(buildFrontPage([], SECTION_ORDER, 3).hero, null);
+  });
+
+  it('alterna secciones a todo el ancho con pares', () => {
+    const sizes = (n: number) => arrangeSections(Array.from({ length: n }, (_, i) => i)).map((row) => row.length);
+    assert.deepEqual([1, 2, 3, 4, 5, 6].map(sizes), [[1], [1, 1], [1, 2], [1, 2, 1], [1, 2, 2], [1, 2, 1, 2]]);
+  });
+
+  it('busca sin tildes y con las palabras en cualquier orden', () => {
+    const item = makeItem('x', 'economia', { titleEs: 'La inflación en Chile baja en 2027' });
+    assert.ok(matchesQuery(item, 'chile INFLACION'));
+    assert.ok(matchesQuery(item, '  cooperativa   2027 '));
+    assert.ok(matchesQuery(item, ''));
+    assert.ok(!matchesQuery(item, 'inflacion peru'));
+  });
+
+  it('no repite el titular como resumen', () => {
+    const title = 'IPSA sube 1,8%: cierre positivo';
+    assert.equal(getSummary(makeItem('x', 'bolsa', { title, rawSnippet: 'IPSA sube 1,8%: cierre positivo  CNN Chile' })), null);
+    assert.equal(getSummary(makeItem('x', 'bolsa', { title, rawSnippet: 'Otra cosa.' })), 'Otra cosa.');
+  });
+
+  it('dice de qué día es la edición, también al cambiar de año', () => {
+    const today = describeEditionDay({ dateKey: '2027-01-01' }, '2027-01-01');
+    assert.deepEqual(today, { daysAgo: 0, phrase: 'de hoy, viernes 1 de enero' });
+    const yesterday = describeEditionDay({ dateKey: '2026-12-31' }, '2027-01-01');
+    assert.deepEqual(yesterday, { daysAgo: 1, phrase: 'de ayer, jueves 31 de diciembre' });
+    assert.equal(describeEditionDay({ dateKey: '2026-12-28' }, '2027-01-01').phrase, 'del lunes 28 de diciembre');
+  });
+});
+
+describe('Lector: búsqueda destacada y notas', () => {
+  const hits = (text: string, query: string) =>
+    splitMatches(text, query)
+      .filter((segment) => segment.hit)
+      .map((segment) => segment.text);
+
+  it('destaca sin importar tildes y sin perder letras del original', () => {
+    const composed = 'La inflación de enero: INFLACIÓN récord';
+    const decomposed = composed.normalize('NFD');
+    assert.deepEqual(hits(composed, 'inflacion'), ['inflación', 'INFLACIÓN']);
+    assert.deepEqual(hits(decomposed, 'inflación'), ['inflación', 'INFLACIÓN'].map((t) => t.normalize('NFD')));
+    for (const text of [composed, decomposed]) {
+      assert.equal(splitMatches(text, 'inflacion record').map((s) => s.text).join(''), text);
+    }
+    assert.deepEqual(hits('🚀 El avión despegó', 'avion'), ['avión']);
+  });
+
+  it('une coincidencias superpuestas y exige palabra completa en las muy cortas', () => {
+    assert.deepEqual(hits('cobreloa', 'cobre breloa'), ['cobreloa']);
+    assert.deepEqual(hits('La IA diaria de Santiago', 'ia'), ['IA']);
+    assert.deepEqual(hits('Nada que ver', 'cobre'), []);
+  });
+
+  it('busca palabras en cualquier orden y recorta alrededor de la primera', () => {
+    assert.equal(matchesAllTerms('Dólar en alza por el cobre', 'COBRE dolar'), true);
+    assert.equal(matchesAllTerms('Dólar en alza', 'cobre dolar'), false);
+    const excerpt = matchExcerpt(`${'palabra '.repeat(40)}inflación ${'después '.repeat(40)}`, 'inflacion') ?? '';
+    assert.ok(excerpt.startsWith('…') && excerpt.endsWith('…') && excerpt.includes('inflación'));
+    assert.ok(excerpt.length <= 175);
+  });
+
+  it('separa notas y frases, y las vuelve a unir igual', () => {
+    const notes = 'Mi idea\n\n> "Primera frase"\n\n> "Segunda frase"';
+    assert.deepEqual(parseNotes(notes), { text: 'Mi idea', quotes: ['Primera frase', 'Segunda frase'] });
+    assert.equal(composeNotes(parseNotes(notes)), notes);
+  });
+
+  it('al guardar una nota no pisa lo escrito en otro dispositivo', () => {
+    assert.equal(mergeNoteText('uno', 'uno', 'uno dos'), 'uno dos');
+    assert.equal(mergeNoteText('uno', 'uno', ''), '');
+    assert.equal(mergeNoteText('uno', 'celular', 'computador'), 'computador\n\ncelular');
+  });
+
+  it('descarta resúmenes vacíos de contenido y reconoce videos guardados', () => {
+    assert.equal(tidySnippet('El IPSA sube hoy PwC', 'El IPSA sube hoy'), '');
+    assert.equal(tidySnippet('La entrada Un año difícil se publicó primero en CIPER Chile .', 'Un año difícil'), '');
+    assert.equal(tidySnippet('Bajada útil de la nota.', 'Titular'), 'Bajada útil de la nota.');
+    const saved = { id: 's', itemId: null, section: 'ciencia' as const, title: 'T', imageUrl: null, summarySimpleEs: '', notes: '', status: 'por_leer' as const, createdAt: '', updatedAt: '' };
+    assert.equal(savedToItem({ ...saved, url: 'https://www.youtube.com/watch?v=abc123' }).videoId, 'abc123');
+    assert.equal(savedToItem({ ...saved, url: 'https://www.df.cl/nota' }).mediaType, 'article');
   });
 });

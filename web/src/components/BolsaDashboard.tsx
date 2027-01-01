@@ -1,29 +1,20 @@
 import { useMemo, useRef, useState } from 'react';
+import type { FormEvent, MouseEvent } from 'react';
+import { Loader2, RefreshCw } from 'lucide-react';
+import type { ExchangeStatus, MarketHistoryRange, MarketQuote } from '../../../shared/types';
 import {
-  Activity,
-  ExternalLink,
-  Loader2,
-  Plus,
-  RefreshCw,
-  Trash2,
-  TrendingDown,
-  TrendingUp,
-  X,
-} from 'lucide-react';
-import { api } from '../api';
-import type {
-  ExchangeStatus,
-  MarketQuote,
-  MarketSymbolGroup,
-  TickerHeadline,
-} from '../../../shared/types';
-import {
-  formatQuoteDate,
-  formatQuotePrice,
-  formatRelativeTime,
-  formatVolume,
-  getExchangeBadgeMeta,
-} from '../lib/sections';
+  describeExchanges,
+  formatDay,
+  formatMoment,
+  formatPrice,
+  formatPriceNumber,
+  isFromToday,
+  MARKET_GROUPS,
+  symbolHint,
+} from '../lib/markets';
+import { formatRelativeTime } from '../lib/sections';
+import { PriceChange } from './PriceChange';
+import { QuoteSheet } from './QuoteSheet';
 import { Sparkline } from './Sparkline';
 
 interface BolsaDashboardProps {
@@ -36,12 +27,33 @@ interface BolsaDashboardProps {
   onRemoveTicker: (symbol: string) => Promise<void>;
 }
 
-const GROUP_TABS: Array<{ id: 'todos' | MarketSymbolGroup; label: string }> = [
-  { id: 'todos', label: 'Todos' },
-  { id: 'indices', label: 'Índices y Cobre' },
-  { id: 'ny', label: 'Wall Street (NY)' },
-  { id: 'santiago', label: 'Bolsa de Santiago' },
+type SortOrder = 'list' | 'up' | 'down';
+type OpenQuote = (quote: MarketQuote, event: MouseEvent<HTMLElement>) => void;
+
+const SORT_OPTIONS: Array<{ id: SortOrder; label: string }> = [
+  { id: 'list', label: 'Mi lista' },
+  { id: 'up', label: 'Más suben' },
+  { id: 'down', label: 'Más bajan' },
 ];
+
+function sortQuotes(quotes: MarketQuote[], order: SortOrder): MarketQuote[] {
+  if (order === 'list') return quotes;
+  const direction = order === 'up' ? -1 : 1;
+  // Los que no tienen variación van siempre al final.
+  return [...quotes].sort((a, b) => {
+    if (a.changePercent === null || b.changePercent === null) {
+      return Number(a.changePercent === null) - Number(b.changePercent === null);
+    }
+    return (a.changePercent - b.changePercent) * direction;
+  });
+}
+
+/** La jornada que comparten casi todos los precios del grupo; las excepciones se marcan en su fila. */
+function mainSession(quotes: MarketQuote[]): string | null {
+  const counts = new Map<string, number>();
+  for (const { sessionDate } of quotes) if (sessionDate) counts.set(sessionDate, (counts.get(sessionDate) ?? 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+}
 
 export function BolsaDashboard({
   quotes,
@@ -52,520 +64,285 @@ export function BolsaDashboard({
   onAddTicker,
   onRemoveTicker,
 }: BolsaDashboardProps) {
-  const [groupFilter, setGroupFilter] = useState<'todos' | MarketSymbolGroup>('todos');
-  const [newSymbol, setNewSymbol] = useState('');
-  const [adding, setAdding] = useState(false);
-  const [selectedSymbol, setSelectedSymbol] = useState<MarketQuote | null>(null);
-  const [headlines, setHeadlines] = useState<TickerHeadline[]>([]);
-  const [loadingNews, setLoadingNews] = useState(false);
-  const detailRef = useRef<HTMLDivElement>(null);
+  const [order, setOrder] = useState<SortOrder>('list');
+  const [openSymbol, setOpenSymbol] = useState<string | null>(null);
+  const [range, setRange] = useState<MarketHistoryRange>('1m');
+  const openerRef = useRef<HTMLElement | null>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
 
-  const visibleQuotes =
-    groupFilter === 'todos' ? quotes : quotes.filter((q) => q.group === groupFilter);
+  const openQuote = quotes.find((q) => q.symbol === openSymbol) ?? null;
+  const keptCount = quotes.filter((q) => q.keptFrom).length;
 
-  const activeQuote = selectedSymbol
-    ? quotes.find((q) => q.symbol === selectedSymbol.symbol) ?? selectedSymbol
-    : null;
+  const handleOpen: OpenQuote = (quote, event) => {
+    openerRef.current = event.currentTarget;
+    setOpenSymbol(quote.symbol);
+  };
 
-  const pulse = useMemo(() => {
-    const valid = quotes.filter(
-      (q) => q.ok && q.changePercent !== null && Number.isFinite(q.changePercent),
-    );
+  const handleClose = () => {
+    setOpenSymbol(null);
+    // La ficha se desmonta primero. Si la fila ya no existe (se quitó de la lista), el foco va al título.
+    requestAnimationFrame(() => {
+      (openerRef.current?.isConnected ? openerRef.current : titleRef.current)?.focus();
+    });
+  };
+
+  return (
+    <section aria-labelledby="bolsa-title" className="space-y-6">
+      <h2 id="bolsa-title" ref={titleRef} tabIndex={-1} className="sr-only">
+        Precios
+      </h2>
+      <div className="space-y-2">
+        <div className="flex flex-wrap items-start justify-between gap-x-8 gap-y-1">
+          <MarketSummary quotes={quotes} exchanges={exchanges} onOpen={handleOpen} />
+          <button
+            type="button"
+            onClick={() => void onRefresh()}
+            disabled={refreshing}
+            className="inline-flex min-h-11 items-center gap-2 text-[13px] text-[var(--ink-soft)] hover:text-[var(--ink)]"
+          >
+            <span>{updatedAt ? `Precios de ${formatRelativeTime(updatedAt).toLowerCase()}` : 'Sin precios aún'}</span>
+            <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--accent)]">
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin motion-reduce:animate-none' : ''}`}
+                aria-hidden="true"
+              />
+              {refreshing ? 'Actualizando…' : 'Actualizar'}
+            </span>
+          </button>
+        </div>
+        {keptCount > 0 && (
+          <p className="text-sm text-[var(--warn)]">
+            Yahoo Finance no respondió por {keptCount === 1 ? 'un valor' : `${keptCount} valores`}. Mostramos su último precio, con
+            la hora en que lo obtuvimos.
+          </p>
+        )}
+      </div>
+
+      <div>
+        <div className="flex flex-wrap items-center gap-x-5 text-[13px]" role="group" aria-label="Ordenar por cambio">
+          <span className="text-[var(--ink-soft)]">Orden</span>
+          {SORT_OPTIONS.map(({ id, label }) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={order === id}
+              onClick={() => setOrder(id)}
+              className={`min-h-11 underline-offset-[6px] ${
+                order === id
+                  ? 'font-semibold text-[var(--ink)] underline decoration-[var(--accent)] decoration-2'
+                  : 'text-[var(--ink-soft)] hover:text-[var(--ink)]'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        <div className="mt-1 grid items-start gap-x-8 gap-y-8 md:grid-cols-2 lg:grid-cols-3">
+          {MARKET_GROUPS.map((group) => {
+            const inGroup = quotes.filter((q) => q.group === group.id);
+            if (inGroup.length === 0) return null;
+            const session = mainSession(inGroup);
+            const today = inGroup.some((q) => q.sessionDate === session && isFromToday(q));
+            return (
+              <div key={group.id} className="border-t-2 border-[var(--ink)] pt-2.5">
+                <h3 className="text-[15px] font-semibold">{group.title}</h3>
+                <p className="text-[13px] text-[var(--ink-soft)]">
+                  {session && (today ? 'Precios de hoy' : `Última sesión: ${formatDay(session, 'long')}`)}
+                </p>
+                <div
+                  aria-hidden="true"
+                  className="mt-2 grid grid-cols-[minmax(0,1fr)_3rem_4.25rem_4.25rem] gap-x-2.5 pb-1 text-right text-[11px] text-[var(--ink-soft)]"
+                >
+                  <span className="text-left">Nombre</span>
+                  <span className="text-center">10 días</span>
+                  <span>{group.unit}</span>
+                  <span>Cambio</span>
+                </div>
+                <ul>
+                  {sortQuotes(inGroup, order).map((q) => (
+                    <QuoteRow key={q.symbol} quote={q} groupCurrency={group.currency} groupSession={session} onOpen={handleOpen} />
+                  ))}
+                </ul>
+              </div>
+            );
+          })}
+        </div>
+        {quotes.length === 0 && (
+          <p className="border-t border-[var(--line)] py-6 text-sm text-[var(--ink-soft)]">
+            Todavía no hay precios. Toca “Actualizar” o agrega una acción.
+          </p>
+        )}
+      </div>
+
+      <AddTicker onAdd={onAddTicker} />
+
+      {openQuote && (
+        <QuoteSheet
+          key={openQuote.symbol}
+          quote={openQuote}
+          range={range}
+          onRangeChange={setRange}
+          onClose={handleClose}
+          onRemove={onRemoveTicker}
+        />
+      )}
+    </section>
+  );
+}
+
+function MarketSummary({ quotes, exchanges, onOpen }: { quotes: MarketQuote[]; exchanges: ExchangeStatus[]; onOpen: OpenQuote }) {
+  const summary = useMemo(() => {
+    const valid = quotes.filter((q) => q.changePercent !== null);
     if (valid.length === 0) return null;
-
-    let up = 0;
-    let down = 0;
-    let flat = 0;
-    let best: MarketQuote | null = null;
-    let worst: MarketQuote | null = null;
-
-    for (const q of valid) {
-      const pct = q.changePercent as number;
-      if (pct > 0) {
-        up += 1;
-        if (!best || pct > (best.changePercent as number)) best = q;
-      } else if (pct < 0) {
-        down += 1;
-        if (!worst || pct < (worst.changePercent as number)) worst = q;
-      } else {
-        flat += 1;
-      }
-    }
-
-    const total = valid.length;
+    const [best] = sortQuotes(valid, 'up');
+    const [worst] = sortQuotes(valid, 'down');
     return {
-      total,
-      up,
-      down,
-      flat,
-      best,
-      worst,
+      today: valid.every(isFromToday),
+      up: valid.filter((q) => (q.changePercent ?? 0) > 0).length,
+      down: valid.filter((q) => (q.changePercent ?? 0) < 0).length,
+      best: (best.changePercent ?? 0) > 0 ? best : null,
+      worst: (worst.changePercent ?? 0) < 0 ? worst : null,
     };
   }, [quotes]);
 
-  const handleAdd = async () => {
-    const clean = newSymbol.trim();
-    if (!clean) return;
+  const leader = (title: string, quote: MarketQuote) => (
+    <button type="button" onClick={(event) => onOpen(quote, event)} className="group min-h-11 text-left">
+      {title}:{' '}
+      <span className="font-semibold text-[var(--ink)] underline decoration-[var(--line)] decoration-2 underline-offset-4 group-hover:decoration-[var(--accent)]">
+        {quote.label}
+      </span>
+      <PriceChange percent={quote.changePercent} className="ml-1.5" />
+    </button>
+  );
+
+  return (
+    <div className="max-w-3xl text-[15px] leading-relaxed text-[var(--ink-soft)]">
+      <p>
+        {describeExchanges(exchanges)}{' '}
+        {summary &&
+          (summary.today
+            ? `Hoy suben ${summary.up} de tus valores y bajan ${summary.down}.`
+            : `En la última sesión subieron ${summary.up} de tus valores y bajaron ${summary.down}.`)}
+      </p>
+      {summary && (
+        <div className="flex flex-wrap gap-x-7">
+          {summary.best && leader('Mayor alza', summary.best)}
+          {summary.worst && leader('Mayor baja', summary.worst)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function QuoteRow({
+  quote,
+  groupCurrency,
+  groupSession,
+  onOpen,
+}: {
+  quote: MarketQuote;
+  groupCurrency: string | null;
+  groupSession: string | null;
+  onOpen: OpenQuote;
+}) {
+  const otherCurrency = groupCurrency !== null && quote.price !== null && quote.currency !== groupCurrency;
+  const otherDate = quote.sessionDate && quote.sessionDate !== groupSession ? formatDay(quote.sessionDate) : null;
+  const details = [symbolHint(quote.symbol), otherCurrency ? quote.currency : null, otherDate].filter(Boolean).join(', ');
+  const warning = quote.keptFrom ? `Obtenido ${formatMoment(quote.keptFrom)}` : !quote.ok ? 'Sin datos por ahora' : null;
+
+  return (
+    <li className="border-t border-[var(--line)]">
+      <button
+        type="button"
+        onClick={(event) => onOpen(quote, event)}
+        className="grid min-h-12 w-full grid-cols-[minmax(0,1fr)_3rem_4.25rem_4.25rem] items-center gap-x-2.5 py-1.5 text-left transition-colors hover:bg-[var(--paper-muted)]/60"
+      >
+        <span className="min-w-0 leading-tight">
+          <span className="block truncate text-sm font-semibold">{quote.label}</span>
+          <span className={`block truncate text-xs ${warning || quote.stale ? 'text-[var(--warn)]' : 'text-[var(--ink-soft)]'}`}>
+            {warning ?? details}
+          </span>
+        </span>
+        <span className="flex justify-center">
+          <Sparkline values={quote.sparkline} width={48} height={22} />
+        </span>
+        <span className="text-right text-sm tabular-nums">
+          <span aria-hidden="true">{formatPriceNumber(quote.price, quote.currency, quote.symbol)}</span>
+          <span className="sr-only">{formatPrice(quote.price, quote.currency, quote.symbol)}</span>
+        </span>
+        <span className="text-right text-[13px]">
+          <PriceChange percent={quote.changePercent} />
+        </span>
+      </button>
+    </li>
+  );
+}
+
+function AddTicker({ onAdd }: { onAdd: (symbol: string) => Promise<void> }) {
+  const [symbol, setSymbol] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!symbol.trim()) {
+      setError('Escribe el código de la acción, por ejemplo ENELCHILE o AMD.');
+      return;
+    }
     setAdding(true);
+    setError(null);
     try {
-      await onAddTicker(clean);
-      setNewSymbol('');
+      await onAdd(symbol.trim());
+      setSymbol('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudo agregar esa acción.');
     } finally {
       setAdding(false);
     }
   };
 
-  const openTickerDetails = async (quote: MarketQuote, shouldScroll = false) => {
-    setSelectedSymbol(quote);
-    setHeadlines([]);
-    setLoadingNews(true);
-    if (shouldScroll) {
-      window.requestAnimationFrame(() => {
-        detailRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      });
-    }
-    try {
-      const res = await api.getTickerNews(quote.symbol);
-      setHeadlines(res.headlines);
-    } catch {
-      setHeadlines([]);
-    } finally {
-      setLoadingNews(false);
-    }
-  };
-
-  const handleInspectTicker = async (quote: MarketQuote) => {
-    if (selectedSymbol?.symbol === quote.symbol) {
-      setSelectedSymbol(null);
-      return;
-    }
-    await openTickerDetails(quote);
-  };
-
-  const has52WeekRange =
-    activeQuote !== null &&
-    typeof activeQuote.fiftyTwoWeekLow === 'number' &&
-    typeof activeQuote.fiftyTwoWeekHigh === 'number' &&
-    Number.isFinite(activeQuote.fiftyTwoWeekLow) &&
-    Number.isFinite(activeQuote.fiftyTwoWeekHigh) &&
-    activeQuote.fiftyTwoWeekHigh > activeQuote.fiftyTwoWeekLow;
-
-  const hasDayRange =
-    activeQuote !== null &&
-    typeof activeQuote.dayLow === 'number' &&
-    typeof activeQuote.dayHigh === 'number' &&
-    Number.isFinite(activeQuote.dayLow) &&
-    Number.isFinite(activeQuote.dayHigh);
-
-  const hasVolume =
-    activeQuote !== null &&
-    typeof activeQuote.volume === 'number' &&
-    Number.isFinite(activeQuote.volume) &&
-    activeQuote.volume > 0;
-
-  const showContextCard = Boolean(activeQuote && (has52WeekRange || hasDayRange || hasVolume));
-
-  const fiftyTwoWeekPosition = (() => {
-    if (!activeQuote || !has52WeekRange || activeQuote.price === null) return null;
-    const low = activeQuote.fiftyTwoWeekLow as number;
-    const high = activeQuote.fiftyTwoWeekHigh as number;
-    return Math.min(100, Math.max(0, ((activeQuote.price - low) / (high - low)) * 100));
-  })();
-
   return (
-    <section className="space-y-5 rounded-3xl border border-[var(--line)] bg-[var(--paper-elevated)] p-4 shadow-sm sm:p-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-        <div className="space-y-2">
-          <p className="text-[11px] font-bold uppercase tracking-wide text-[#0f5257] dark:text-[#7ed4d7]">
-            Watchlist y cotizaciones en vivo
-          </p>
-          <h3 className="font-editorial text-3xl text-[var(--ink)]">
-            Wall Street, Santiago (IPSA) y tus acciones
-          </h3>
-          {exchanges.length > 0 && (
-            <div className="flex flex-wrap gap-2">
-              {exchanges.map((ex) => {
-                const badge = getExchangeBadgeMeta(ex.state);
-                return (
-                  <span
-                    key={ex.id}
-                    className={`inline-flex flex-wrap items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold ${badge.pillClass}`}
-                  >
-                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${badge.dotClass}`} />
-                    <span>{ex.name}:</span>
-                    <span>{ex.label}</span>
-                    <span className="font-normal opacity-80">· {ex.localHours}</span>
-                  </span>
-                );
-              })}
-            </div>
-          )}
-          <p className="text-xs text-[var(--ink-soft)]">
-            Haz clic en cualquier acción para ver sus últimos titulares y reportes de ganancias.
-            {updatedAt ? ` · Actualizado ${formatRelativeTime(updatedAt).toLowerCase()}` : ''}
-          </p>
-        </div>
-
+    <form onSubmit={(event) => void handleSubmit(event)} noValidate className="border-t border-[var(--line)] pt-4">
+      <label htmlFor="add-ticker" className="text-[15px] font-semibold">
+        Agregar una acción
+      </label>
+      <p id="add-ticker-help" className="mt-0.5 max-w-xl text-[13px] leading-relaxed text-[var(--ink-soft)]">
+        Escribe su código de bolsa: ENELCHILE en Santiago, AMD en Nueva York. Si está en las dos, agrega .SN para elegir Santiago
+        (LTM.SN).
+      </p>
+      <div className="mt-2 flex gap-2">
+        <input
+          id="add-ticker"
+          type="text"
+          value={symbol}
+          onChange={(event) => {
+            setSymbol(event.target.value);
+            setError(null);
+          }}
+          autoCapitalize="characters"
+          autoComplete="off"
+          autoCorrect="off"
+          spellCheck={false}
+          maxLength={24}
+          aria-describedby={error ? 'add-ticker-error' : 'add-ticker-help'}
+          aria-invalid={error !== null}
+          className="min-h-11 w-full min-w-0 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 text-base uppercase sm:max-w-60 sm:text-sm"
+        />
         <button
-          type="button"
-          onClick={() => void onRefresh()}
-          disabled={refreshing}
-          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] transition hover:border-[#0f5257] disabled:opacity-60"
+          type="submit"
+          disabled={adding}
+          className="inline-flex min-h-11 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--ink)] px-4 text-sm font-semibold text-[var(--paper)] disabled:opacity-60"
         >
-          {refreshing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
-          <span>Actualizar precios</span>
+          {adding && <Loader2 className="h-4 w-4 animate-spin motion-reduce:animate-none" aria-hidden="true" />}
+          {adding ? 'Buscando…' : 'Agregar'}
         </button>
       </div>
-
-      {/* Pulso de hoy en tu Watchlist */}
-      {pulse && (
-        <div className="rounded-2xl border border-[var(--line)] bg-[var(--paper)] p-4 space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
-              <Activity className="h-3.5 w-3.5 text-[#0f5257] dark:text-[#7ed4d7]" />
-              <span>Pulso de hoy en tu Watchlist</span>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium tabular-nums text-[var(--ink-soft)]">
-              <span className="text-[var(--ok)]">{pulse.up} al alza</span>
-              <span>·</span>
-              <span className="text-[#b42318] dark:text-[#f87171]">{pulse.down} a la baja</span>
-              {pulse.flat > 0 && (
-                <>
-                  <span>·</span>
-                  <span>{pulse.flat} sin cambio</span>
-                </>
-              )}
-            </div>
-          </div>
-
-          <div
-            role="img"
-            aria-label={`${pulse.up} acciones al alza, ${pulse.down} a la baja y ${pulse.flat} sin cambio`}
-            className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--paper-muted)]"
-          >
-            {pulse.up > 0 && (
-              <div
-                style={{ width: `${(pulse.up / pulse.total) * 100}%` }}
-                className="h-full bg-[var(--ok)] transition-all"
-              />
-            )}
-            {pulse.flat > 0 && (
-              <div
-                style={{ width: `${(pulse.flat / pulse.total) * 100}%` }}
-                className="h-full bg-[var(--line)] transition-all"
-              />
-            )}
-            {pulse.down > 0 && (
-              <div
-                style={{ width: `${(pulse.down / pulse.total) * 100}%` }}
-                className="h-full bg-[#b42318] transition-all dark:bg-[#f87171]"
-              />
-            )}
-          </div>
-
-          <div className="grid gap-2.5 sm:grid-cols-2">
-            {pulse.best ? (
-              <button
-                type="button"
-                onClick={() => void openTickerDetails(pulse.best as MarketQuote, true)}
-                className="flex items-center justify-between gap-2 rounded-xl border border-[var(--ok)]/25 bg-[var(--ok-soft)]/55 px-3 py-2.5 text-left transition hover:border-[var(--ok)]/60"
-              >
-                <div className="min-w-0">
-                  <p className="text-[10px] font-bold uppercase tracking-wide text-[var(--ok)]">
-                    Mayor alza del día
-                  </p>
-                  <p className="truncate text-xs font-bold text-[var(--ink)]">
-                    {pulse.best.label}{' '}
-                    <span className="font-normal text-[var(--ink-soft)]">
-                      ({pulse.best.symbol.replace('.SN', '')})
-                    </span>
-                  </p>
-                </div>
-                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-[var(--ok-soft)] px-2 py-1 text-xs font-bold tabular-nums text-[var(--ok)]">
-                  <TrendingUp className="h-3 w-3" />
-                  +{(pulse.best.changePercent as number).toFixed(2)}%
-                </span>
-              </button>
-            ) : (
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2.5 text-xs text-[var(--ink-soft)]">
-                Sin alzas registradas hoy en tu Watchlist.
-              </div>
-            )}
-
-            {pulse.worst ? (
-              <button
-                type="button"
-                onClick={() => void openTickerDetails(pulse.worst as MarketQuote, true)}
-                className="flex items-center justify-between gap-2 rounded-xl border border-[#b42318]/20 bg-[#b42318]/8 px-3 py-2.5 text-left transition hover:border-[#b42318]/50 dark:border-[#f87171]/25 dark:bg-[#f87171]/10"
-              >
-                <div className="min-w-0">
-                  <p className="text-[10px] font-bold uppercase tracking-wide text-[#b42318] dark:text-[#f87171]">
-                    Mayor baja del día
-                  </p>
-                  <p className="truncate text-xs font-bold text-[var(--ink)]">
-                    {pulse.worst.label}{' '}
-                    <span className="font-normal text-[var(--ink-soft)]">
-                      ({pulse.worst.symbol.replace('.SN', '')})
-                    </span>
-                  </p>
-                </div>
-                <span className="inline-flex shrink-0 items-center gap-0.5 rounded-lg bg-[#b42318]/12 px-2 py-1 text-xs font-bold tabular-nums text-[#b42318] dark:bg-[#f87171]/15 dark:text-[#f87171]">
-                  <TrendingDown className="h-3 w-3" />
-                  {(pulse.worst.changePercent as number).toFixed(2)}%
-                </span>
-              </button>
-            ) : (
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2.5 text-xs text-[var(--ink-soft)]">
-                Sin bajas registradas hoy en tu Watchlist.
-              </div>
-            )}
-          </div>
-        </div>
+      {error && (
+        <p id="add-ticker-error" role="alert" className="mt-2 text-sm text-[var(--accent)]">
+          {error}
+        </p>
       )}
-
-      {/* Group pills + quick add ticker */}
-      <div className="flex flex-col gap-3 border-y border-[var(--line)] py-3 lg:flex-row lg:items-center lg:justify-between">
-        <div className="flex flex-wrap gap-1.5">
-          {GROUP_TABS.map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setGroupFilter(t.id)}
-              className={`rounded-full px-3 py-1 text-xs font-semibold transition ${
-                groupFilter === t.id
-                  ? 'bg-[#0f5257] text-white dark:bg-[#5ec2c6] dark:text-[#111]'
-                  : 'border border-[var(--line)] bg-[var(--paper)] text-[var(--ink-soft)] hover:text-[var(--ink)]'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex gap-2">
-          <input
-            type="text"
-            value={newSymbol}
-            onChange={(e) => setNewSymbol(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && void handleAdd()}
-            placeholder="Ej: AMD, NFLX, ENELCHILE"
-            aria-label="Agregar acción a tu Watchlist"
-            className="w-full min-w-0 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-xs text-[var(--ink)] sm:w-52"
-          />
-          <button
-            type="button"
-            onClick={() => void handleAdd()}
-            disabled={adding || !newSymbol.trim()}
-            className="inline-flex shrink-0 items-center gap-1 rounded-xl bg-[#0f5257] px-3.5 py-1.5 text-xs font-semibold text-white disabled:opacity-50 dark:bg-[#5ec2c6] dark:text-[#111]"
-          >
-            {adding ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
-            <span>Agregar</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Quotes grid */}
-      <div className="grid gap-3 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4">
-        {visibleQuotes.map((q) => {
-          const pct = q.changePercent ?? 0;
-          const positive = pct >= 0;
-          const isSelected = activeQuote?.symbol === q.symbol;
-          return (
-            <div
-              key={q.symbol}
-              role="button"
-              tabIndex={0}
-              onClick={() => void handleInspectTicker(q)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  void handleInspectTicker(q);
-                }
-              }}
-              className={`group relative cursor-pointer rounded-2xl border p-3.5 transition ${
-                isSelected
-                  ? 'border-[#0f5257] bg-[#0f5257]/8 ring-2 ring-[#0f5257]/15 dark:border-[#5ec2c6]'
-                  : 'border-[var(--line)] bg-[var(--paper)] hover:border-[#0f5257]/50'
-              }`}
-            >
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void onRemoveTicker(q.symbol);
-                  if (isSelected) setSelectedSymbol(null);
-                }}
-                onKeyDown={(e) => e.stopPropagation()}
-                aria-label={`Quitar ${q.label}`}
-                title="Quitar de Watchlist"
-                className="absolute top-1.5 right-1.5 flex h-8 w-8 items-center justify-center rounded-xl text-[var(--ink-soft)] opacity-70 transition hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] focus:opacity-100 sm:opacity-0 sm:group-hover:opacity-100"
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-              </button>
-
-              <div className="flex items-start justify-between gap-2 pr-8">
-                <div className="min-w-0">
-                  <p className="truncate text-xs font-bold text-[var(--ink)]">{q.label}</p>
-                  <p className="text-[10px] font-medium text-[var(--ink-soft)]">
-                    {q.symbol.replace('.SN', '')}
-                    {q.group === 'santiago' ? ' · Santiago' : q.group === 'ny' ? ' · NY' : ''}
-                  </p>
-                </div>
-              </div>
-
-              <div className="mt-3 flex items-end justify-between gap-2">
-                <div className="space-y-1">
-                  <p className="text-base font-bold tabular-nums text-[var(--ink)]">
-                    {formatQuotePrice(q.price, q.currency, q.symbol)}
-                  </p>
-                  {q.stale ? (
-                    <span className="inline-flex rounded-md bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warn)]">
-                      {formatQuoteDate(q.marketTime)}
-                    </span>
-                  ) : q.changePercent !== null ? (
-                    <span
-                      className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
-                        positive
-                          ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
-                          : 'bg-[#b42318]/12 text-[#b42318] dark:text-[#f87171]'
-                      }`}
-                    >
-                      {positive ? <TrendingUp className="h-2.5 w-2.5" /> : <TrendingDown className="h-2.5 w-2.5" />}
-                      {positive ? '+' : ''}
-                      {pct.toFixed(2)}%
-                    </span>
-                  ) : (
-                    <span className="text-[10px] text-[var(--ink-soft)]">Variación no disponible</span>
-                  )}
-                </div>
-                <Sparkline values={q.sparkline} positive={positive} width={60} height={26} />
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Selected ticker news / earnings drill-down */}
-      {activeQuote && (
-        <div
-          ref={detailRef}
-          className="space-y-4 rounded-2xl border border-[#0f5257]/35 bg-[var(--paper)] p-4 sm:p-5"
-        >
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <h4 className="font-editorial text-2xl text-[var(--ink)]">
-                Noticias y reportes de ganancias: {activeQuote.label} ({activeQuote.symbol})
-              </h4>
-              <p className="text-[11px] text-[var(--ink-soft)]">
-                Titulares recientes obtenidos en directo para esta acción.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setSelectedSymbol(null)}
-              aria-label="Cerrar panel de noticias de acción"
-              className="shrink-0 rounded-xl p-1.5 text-[var(--ink-soft)] hover:bg-[var(--paper-muted)]"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-
-          {showContextCard && (
-            <div className="grid gap-3 rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] p-3.5 sm:grid-cols-[1.4fr_1fr]">
-              {has52WeekRange && (
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="font-bold uppercase tracking-wide text-[var(--ink-soft)]">
-                      Rango de 52 semanas
-                    </span>
-                    <span className="font-semibold tabular-nums text-[var(--ink)]">
-                      Actual: {formatQuotePrice(activeQuote.price, activeQuote.currency, activeQuote.symbol)}
-                    </span>
-                  </div>
-                  <div className="relative h-2.5 w-full rounded-full bg-[var(--paper-muted)]">
-                    <div className="absolute inset-0 rounded-full bg-gradient-to-r from-[#b42318]/25 via-[#0f5257]/25 to-[var(--ok)]/40" />
-                    {fiftyTwoWeekPosition !== null && (
-                      <div
-                        style={{ left: `${fiftyTwoWeekPosition}%` }}
-                        aria-hidden="true"
-                        className="absolute top-1/2 h-4 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[var(--paper-elevated)] bg-[var(--accent)] shadow-sm"
-                      />
-                    )}
-                  </div>
-                  <div className="flex items-center justify-between text-[11px] font-medium tabular-nums text-[var(--ink-soft)]">
-                    <span>
-                      Mín: {formatQuotePrice(activeQuote.fiftyTwoWeekLow ?? null, activeQuote.currency, activeQuote.symbol)}
-                    </span>
-                    <span>
-                      Máx: {formatQuotePrice(activeQuote.fiftyTwoWeekHigh ?? null, activeQuote.currency, activeQuote.symbol)}
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {(hasDayRange || hasVolume) && (
-                <div className="flex flex-wrap items-center gap-4 border-t border-[var(--line)] pt-2.5 sm:flex-col sm:items-start sm:justify-center sm:gap-2 sm:border-t-0 sm:border-l sm:pt-0 sm:pl-4">
-                  {hasDayRange && (
-                    <div>
-                      <p className="text-[10px] font-bold uppercase tracking-wide text-[var(--ink-soft)]">
-                        Rango del día
-                      </p>
-                      <p className="text-xs font-semibold tabular-nums text-[var(--ink)]">
-                        {formatQuotePrice(activeQuote.dayLow ?? null, activeQuote.currency, activeQuote.symbol)} –{' '}
-                        {formatQuotePrice(activeQuote.dayHigh ?? null, activeQuote.currency, activeQuote.symbol)}
-                      </p>
-                    </div>
-                  )}
-                  {hasVolume && (
-                    <div>
-                      <p className="text-[10px] font-bold uppercase tracking-wide text-[var(--ink-soft)]">
-                        Volumen
-                      </p>
-                      <p className="text-xs font-semibold tabular-nums text-[var(--ink)]">
-                        {formatVolume(activeQuote.volume)}
-                      </p>
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          )}
-
-          {loadingNews ? (
-            <div className="flex items-center gap-2 py-5 text-xs text-[var(--ink-soft)]">
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#0f5257]" />
-              <span>Buscando últimos titulares y reportes de {activeQuote.label}...</span>
-            </div>
-          ) : headlines.length === 0 ? (
-            <p className="py-3 text-xs text-[var(--ink-soft)]">
-              No encontramos titulares recientes para esta acción ahora mismo.
-            </p>
-          ) : (
-            <ul className="divide-y divide-[var(--line)]">
-              {headlines.map((h, i) => (
-                <li key={`${h.url}-${i}`} className="py-2.5">
-                  <a
-                    href={h.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="group flex items-start justify-between gap-3"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <p className="text-sm font-medium text-[var(--ink)] group-hover:text-[var(--accent)]">
-                        {h.title}
-                      </p>
-                      <p className="text-[11px] text-[var(--ink-soft)]">
-                        {h.source} · {formatRelativeTime(h.publishedAt)}
-                      </p>
-                    </div>
-                    <ExternalLink className="mt-1 h-3.5 w-3.5 shrink-0 text-[var(--ink-soft)] opacity-60 group-hover:text-[var(--accent)]" />
-                  </a>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
-      )}
-    </section>
+    </form>
   );
 }

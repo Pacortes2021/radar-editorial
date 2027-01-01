@@ -17,16 +17,18 @@ Está pensado para curar noticias en palabras simples usando un *skill* de **Ant
 
 ---
 
-## Novedades principales (Wave 4)
+## Qué hace
 
-- **Bolsa y horarios en vivo:** Badges de estado (**Abierta**, **Pre-mercado**, **Post-mercado**, **Cerrada**) para **Wall Street (NY)** y **Bolsa de Santiago (CL)**, según un calendario propio de feriados y cierres anticipados, minigráficos de los últimos 10 cierres válidos (rango `1mo` en Yahoo Finance con 1 reintento ante `429`/`5xx`; en Santiago se usan barras por hora porque los cierres diarios llegan atrasados), aviso *"Dato del…"* cuando el último precio tiene más de una semana, tarjeta **Pulso de hoy en tu Watchlist** (conteo alza/baja + mayor alza y mayor baja) y ficha por acción con **Rango de 52 semanas**, **Rango del día** y **Volumen**.
-- **Agrupación inteligente por evento:** Además de deduplicar por URL canónica, agrupa artículos de distintos medios dentro de la misma sección y ventana de 48 horas (similitud Jaccard y coeficiente de solapamiento), guardando `articleTitle` por fuente para comparar titulares dentro del lector.
-- **Búsqueda global (`⌘K` / `/`):** Modal instantáneo que busca en **todas tus ediciones pasadas** y en tus **noticias guardadas y notas** usando SQLite (`LIKE` seguro con `ESCAPE`).
-- **Lector limpio con subrayados y progreso:** Barra de progreso de lectura fija arriba, bloque *"Cobertura en X medios"*, y selección de cualquier frase dentro del **Modo Artículo Limpio** para guardarla en un clic dentro de *"Mis notas"* (mostrada como cita destacada en la lista de guardadas).
-- **Respaldo e importación OPML:** Exporta o importa tu lista completa de fuentes y canales en formato estándar **OPML 2.0** agrupado por las 6 secciones.
-- **Seguridad SSRF endurecida:** Validación de IPs privadas IPv4/IPv6 (incluyendo `::ffff:` decimal y hex), resolución DNS previa (`dns.lookup`) y seguimiento manual de hasta 4 redirecciones en `server/reader.ts`.
+- **Portada de diario:** una noticia principal, bloques por sección, barra de secciones siempre a mano y avance de lectura (*"Llevas 5 de 19"*). Si la edición no es la de hoy, lo avisa y ofrece traer la nueva.
+- **Lector limpio:** el texto completo se abre dentro de la app, con noticia anterior y siguiente (botones o flechas del teclado), tamaño y tipo de letra a elección, y frases que se guardan al seleccionarlas. Si un medio no deja leer el texto, lo dice y ofrece reintentar o abrir el original; un corte de internet se informa aparte.
+- **Lista de lectura:** noticias *Por leer*, *Favoritas* y *Archivadas*, con buscador y notas que se guardan solas. Una noticia con notas no se borra al tocar el marcador de la portada.
+- **Búsqueda global (`⌘K` o `/`):** busca en todas las ediciones, guardadas y notas, sin importar tildes ni el orden de las palabras (índice FTS5 de SQLite).
+- **Bolsa:** tabla de índices, Nueva York y Santiago ordenable por alza o baja, y ficha por valor con gráfico de 1 semana, 1 mes, 6 meses y 1 año. Calendario propio de feriados y cierres anticipados. Si Yahoo Finance falla, se muestra el último precio con su hora.
+- **Agrupación por evento:** junta la misma noticia de distintos medios (misma sección, 48 horas). Es prudente a propósito: no une titulares con empresas, cifras o sentidos distintos, así que puede dejar separadas algunas que sí iban juntas.
+- **Personalizar:** los cambios se guardan solos, con opción de deshacer al quitar una fuente. Incluye temas, canales de YouTube, noticias por sección, fotos y respaldo **OPML 2.0**.
+- **Sin conexión:** la app instalada abre la última edición, las guardadas y los artículos ya leídos aunque el servidor esté apagado. Necesita `localhost` o HTTPS: por Wi-Fi (`http://192.168…`) el navegador del celular no lo permite.
+- **Descargas seguras:** artículos, fuentes y canales pasan por `server/safe-fetch.ts`, que revisa la dirección IP en la misma conexión, sigue hasta 5 redirecciones y corta a los 3 MB. Por eso no acepta fuentes alojadas en la red de tu casa. Las páginas se procesan en un hilo aparte con 6 segundos de límite.
 - **Acceso protegido en la red local:** tu computador entra directo; cualquier otro aparato necesita la clave incluida en el QR (se guarda en `data/access-key.txt`; para cambiarla, borra ese archivo y reinicia). La app solo responde a sus propias direcciones y rechaza cambios iniciados desde otros sitios web. Si la abres con otro nombre (por ejemplo, un dominio de Tailscale), agrégalo en `RADAR_HOSTS`, separado por comas.
-- **PWA y experiencia editorial:** Progreso *"Leídas X/Y"*, doble filete editorial en cabecera, animaciones suaves (respetando `prefers-reduced-motion`), tema oscuro persistente en `localStorage` y caché *network-first* en `sw.js` para seguir abriendo la última edición sin señal.
 
 ---
 
@@ -34,8 +36,8 @@ Está pensado para curar noticias en palabras simples usando un *skill* de **Ant
 
 ```mermaid
 flowchart LR
-  A["Fuentes RSS + YouTube + Google News"] --> B["Colectores y Clustering (server/collectors, scoring.ts)"]
-  M["Yahoo Finance 1mo + Estado Bolsas (server/markets.ts)"] --> E["API Express (server/index.ts)"]
+  A["Fuentes RSS + YouTube + Google News"] --> B["Colectores y Clustering (server/collectors, clustering.ts, scoring.ts)"]
+  M["Yahoo Finance + Estado Bolsas (server/markets.ts)"] --> E["API Express (server/index.ts)"]
   B --> C["SQLite WAL nativo (node:sqlite)"]
   C <--> D["Curación vía Skill Antigravity (.agents/skills)"]
   C --> E
@@ -45,7 +47,7 @@ flowchart LR
 
 **Stack principal:**
 - **Runtime / Backend:** Node.js `>= 22.5` (ESM), `node:sqlite` (`DatabaseSync` en modo WAL), Express 4, TypeScript, `cheerio`, `fast-xml-parser`, `@mozilla/readability`, `linkedom` y `qrcode`.
-- **Frontend:** React 19, Vite 6, Tailwind CSS v4, `lucide-react` y PWA (`manifest.webmanifest`, `icon.svg`, `sw.js` `v2`).
+- **Frontend:** React 19, Vite 6, Tailwind CSS v4, `lucide-react` y PWA (`manifest.webmanifest`, íconos PNG y SVG, `sw.js`).
 - **Curación IA sin API keys:** Workflow por CLI (`collect` → `export-pending` → edición curada por el agente → `import-edition`).
 
 ---
@@ -60,28 +62,32 @@ radar-editorial/
 │   ├── collectors/                  # Colectores RSS, YouTube, Google News y Yahoo Watchlist
 │   ├── access.ts                    # Clave para otros aparatos y protección de la API local
 │   ├── calendar.ts                  # Feriados y cierres anticipados de NY y Santiago
+│   ├── clustering.ts                # Decide si dos titulares cuentan el mismo hecho
 │   ├── cli.ts                       # Comandos collect, export-pending e import-edition
-│   ├── db.ts                        # SQLite (editions, items, saved, article_cache, search, highlights)
+│   ├── db.ts                        # SQLite (ediciones, guardadas, artículos y búsqueda FTS5)
 │   ├── index.ts                     # Servidor Express (0.0.0.0:4173) y API REST
-│   ├── markets.ts                   # Cotizaciones 1mo, sparklines 10d, horarios de bolsas y noticias
+│   ├── markets.ts                   # Cotizaciones, historial, horarios de bolsas y noticias
 │   ├── opml.ts                      # Exportación e importación OPML 2.0 por sección
 │   ├── paths.ts                     # Rutas del proyecto y archivos en data/
 │   ├── profile.ts                   # Perfil por defecto, feeds y watchlist (18 símbolos)
-│   ├── reader.ts                    # Modo Artículo Limpio (Readability, sanitización y guard SSRF/DNS)
-│   ├── scoring.ts                   # Canonicalización, clustering por evento y puntaje por reglas
+│   ├── reader.ts                    # Modo Artículo Limpio (Readability y sanitización)
+│   ├── reader-worker.ts             # Hilo aparte donde se procesan las páginas
+│   ├── safe-fetch.ts                # Descargas que no pueden llegar a tu red local
+│   ├── scoring.ts                   # Canonicalización, agrupación y puntaje por reglas
 │   └── youtube.ts                   # Resolución de canales YouTube (@handle o URL)
 ├── shared/
+│   ├── text.ts                      # Comparar texto sin tildes ni mayúsculas
 │   └── types.ts                     # Tipos compartidos entre servidor y frontend
 ├── tests/
-│   └── core.test.ts                 # Pruebas unitarias (26 tests)
+│   └── core.test.ts                 # Pruebas unitarias (67 tests)
 ├── tts/                             # Base pausada para Fase 2 (scripts Python de Piper TTS)
 └── web/
-    ├── public/                      # PWA (manifest, ícono SVG, service worker v2)
+    ├── public/                      # PWA (manifest, ícono SVG, service worker)
     └── src/
-        ├── components/              # MarketStrip, BolsaDashboard, GlobalSearchModal, ReaderDrawer, etc.
-        ├── lib/sections.ts          # Metadatos visuales y formateadores (volumen, bolsas, precios)
+        ├── components/              # FrontPage, ReaderDrawer, SavedList, BolsaDashboard, GlobalSearchModal, etc.
+        ├── lib/                     # Portada, precios, notas, búsqueda y preferencias de lectura
         ├── api.ts                   # Cliente HTTP hacia la API local
-        └── App.tsx                  # Navegación principal, atajos ⌘K y progreso de lectura
+        └── App.tsx                  # Navegación principal y estado de la app
 ```
 
 > **Nota sobre `tts/`:** Contiene scripts de una prueba inicial de voz offline (*Piper TTS*). La **Fase 2 de Audio** está pausada para reemplazar esa voz por una opción más natural (ej. voces neurales en español chileno o guion conversacional a 2 voces).
@@ -95,6 +101,7 @@ radar-editorial/
 | `GET` | `/api/editions` | Lista ediciones guardadas (cacheada *network-first* por `sw.js`). |
 | `GET` | `/api/editions/:id` | Detalle de una edición con todas sus noticias y claves. |
 | `POST` | `/api/collect` | Recolecta fuentes RSS/YouTube y crea una edición sin curar. |
+| `GET` | `/api/markets/:symbol/history` | Historial para el gráfico (`?range=1w`, `1m`, `6m` o `1y`). |
 | `GET` | `/api/search?q=...` | Búsqueda global en ediciones pasadas, noticias guardadas y notas. |
 | `PATCH` | `/api/items/:id/read` | Marca o desmarca una noticia como leída. |
 | `GET` | `/api/items/:id/article` | Extrae y cachea el Modo Artículo Limpio (`?refresh=1` fuerza recarga). |
@@ -134,7 +141,7 @@ Otros comandos útiles:
 ```bash
 npm run export-pending                         # Exporta candidatos equilibrados por sección
 npm run import-edition -- data/pending_curated.json
-npm test                                       # 26 pruebas unitarias
+npm test                                       # 67 pruebas unitarias
 ```
 
 El archivo `data/profile.json` y la base `data/radar.db` se crean automáticamente en el primer arranque y están ignorados en `.gitignore`.
@@ -144,12 +151,11 @@ El archivo `data/profile.json` y la base `data/radar.db` se crean automáticamen
 ## Estado actual y preguntas abiertas para feedback
 
 **Estado actual:**
-- **Fase 1 + Wave 4 (operativas):** 6 secciones en español, curación con *6 claves de hoy*, clustering por evento, búsqueda global `⌘K`, subrayado de frases en Modo Artículo Limpio, canales de YouTube, Bolsa NY + IPSA Santiago (estado de mercado, pulso Watchlist, rango 52 semanas), OPML y PWA móvil con soporte offline de la última edición.
-- **Fase 2 (pausada):** Resumen en audio / mini-podcast diario a 2 voces chilenas.
+- **Operativo:** todo lo descrito en *Qué hace*.
+- **Fase 2 (pausada):** resumen en audio / mini-podcast diario a 2 voces chilenas.
+- **IPSA:** desde septiembre de 2026 el índice lo administra MSCI y Yahoo Finance dejó de actualizar `SPIPSA.SN`. La app conserva ese símbolo en tu lista, pero pide los datos de `MXIPSAGC.SN`.
 
 **Si estás revisando este repositorio (humano u otra IA), nos sirve muchísimo tu opinión sobre:**
-1. **Resiliencia y seguridad en red local:** ¿Queda algún borde en `server/reader.ts` (por ejemplo *DNS rebinding* entre `dns.lookup` y `fetch`, o manejo de tamaño máximo de respuesta) o en `server/markets.ts` (`SPIPSA.SN` está congelado en Yahoo Finance desde el 31-08-2026: ¿qué fuente gratuita del IPSA conviene usar?)?
-2. **Búsqueda en español sin acentos:** Hoy `searchAll` usa `LIKE` en SQLite nativo (`lower()` solo pliega ASCII). ¿Conviene añadir una columna normalizada sin tildes o FTS5 con tokenizer `unicode61 remove_diacritics 2`?
-3. **Bolsa y reportes de ganancias (*earnings*):** ¿Cuál sería la forma más liviana y gratuita de sumar un **calendario de próximos reportes** y un resumen **"A favor vs. Riesgos"** por acción?
-4. **Clustering por evento:** Hoy agrupamos dentro de la misma sección y 48 h con Jaccard `>= 0.45` o solapamiento `>= 0.62`. ¿Cómo evitarías falsos positivos en noticias financieras repetitivas tipo *"acciones suben por inflación"*?
-5. **Siguiente salto UX móvil:** ¿Qué mejorarías primero para lectura diaria desde el celular (subrayado táctil, compartir enlaces hacia Guardadas, alertas puntuales por Telegram)?
+1. **Reportes de ganancias:** ¿cuál sería la forma más liviana y gratuita de sumar un calendario de próximos reportes?
+2. **Agrupación por evento:** ¿qué titulares de un mismo hecho quedan separados y deberían unirse? (`server/clustering.ts`)
+3. **Celular sin conexión:** ¿cuál es la manera más simple de tener HTTPS en la red de la casa para que la app instalada funcione sin señal?

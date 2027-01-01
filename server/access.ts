@@ -15,7 +15,13 @@ const ATTEMPT_WINDOW_MS = 60_000;
 const LOOPBACK_HOSTS = ['localhost', '127.0.0.1', '::1'];
 const VITE_DEV_PORT = '5173';
 // El navegador pide el manifest sin cookies, así que no puede exigir clave.
-const PUBLIC_PATHS = new Set(['/manifest.webmanifest', '/icon.svg']);
+const PUBLIC_PATHS = new Set([
+  '/manifest.webmanifest',
+  '/icon.svg',
+  '/apple-touch-icon.png',
+  '/icon-192.png',
+  '/icon-512.png',
+]);
 
 function normalizeKey(value: string): string {
   return value.toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -176,7 +182,7 @@ export function createAccessGuard(accessKey: string, isTrustedClient: (req: Requ
     }
     if (!matches(normalizeKey(givenKey), expectedKey)) {
       failedAttempts.count += 1;
-      deny(req, res, 401, 'Esa clave no es correcta. Revísala en la ventana "Celular / QR" de tu computador.');
+      deny(req, res, 401, 'Esa clave no es correcta. Búscala en tu computador: Más opciones, Abrir en tu celular.');
       return;
     }
 

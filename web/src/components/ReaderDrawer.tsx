@@ -1,24 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  AlertCircle,
+  ArrowLeft,
+  ArrowRight,
   Bookmark,
   BookmarkCheck,
   Check,
-  CheckCircle2,
+  CheckCheck,
   ExternalLink,
-  FileText,
-  Highlighter,
-  Layers,
-  Lightbulb,
-  Loader2,
-  Play,
-  ThumbsDown,
-  ThumbsUp,
   X,
 } from 'lucide-react';
 import { api } from '../api';
-import type { CleanArticle, RadarItem } from '../../../shared/types';
-import { formatRelativeTime, SECTION_META } from '../lib/sections';
+import type { RadarItem } from '../../../shared/types';
+import { useReadingPrefs } from '../lib/readingPrefs';
+import { parseNotes } from '../lib/savedNotes';
+import { isTopDialog, useDialog } from '../lib/useDialog';
+import { ReaderArticle } from './ReaderArticle';
+import { ReaderPreferences } from './ReaderPreferences';
+import { ReaderQuoteBar } from './ReaderQuoteBar';
 
 interface ReaderDrawerProps {
   item: RadarItem | null;
@@ -28,9 +26,68 @@ interface ReaderDrawerProps {
   onToggleRead: (item: RadarItem) => void;
   onFeedback: (keyword: string, action: 'boost' | 'mute') => void;
   onSaveHighlight: (item: RadarItem, quote: string) => Promise<void>;
+  /** Noticia anterior/siguiente de la lista desde la que se abrió; sin definir si no hay. */
+  onPrev?: () => void;
+  onNext?: () => void;
+  /** Por ejemplo "3 de 20". */
+  positionLabel?: string;
 }
 
-export function ReaderDrawer({
+export function ReaderDrawer({ item, ...props }: ReaderDrawerProps) {
+  return item ? <ReaderPanel {...props} item={item} /> : null;
+}
+
+/** Notas de la noticia si está guardada: para pintar sus frases y no borrarlas sin avisar. */
+function useSavedNotes(url: string, isSaved: boolean): [string, () => Promise<void>] {
+  const [loaded, setLoaded] = useState({ url: '', notes: '' });
+
+  const reload = useCallback(async () => {
+    try {
+      const { saved } = await api.listSaved();
+      setLoaded({ url, notes: saved.find((entry) => entry.url === url)?.notes ?? '' });
+    } catch {
+      // Sin las notas el lector funciona igual.
+    }
+  }, [url]);
+
+  useEffect(() => {
+    if (isSaved) void reload();
+  }, [isSaved, reload]);
+
+  return [isSaved && loaded.url === url ? loaded.notes : '', reload];
+}
+
+interface ActionProps {
+  icon: ReactNode;
+  label: string;
+  onClick?: () => void;
+  href?: string;
+  pressed?: boolean;
+  disabled?: boolean;
+}
+
+/** Botón de la barra: ícono sobre texto en el celular, en línea en el computador. */
+function Action({ icon, label, onClick, href, pressed, disabled }: ActionProps) {
+  const className = `reader-action max-sm:min-h-14 max-sm:flex-1 max-sm:flex-col max-sm:gap-1 max-sm:px-0 max-sm:text-[11px] ${
+    pressed ? 'text-[var(--accent)]' : ''
+  }`;
+  if (href) {
+    return (
+      <a href={href} target="_blank" rel="noreferrer" className={className}>
+        {icon}
+        <span>{label}</span>
+      </a>
+    );
+  }
+  return (
+    <button type="button" onClick={onClick} aria-pressed={pressed} disabled={disabled} className={className}>
+      {icon}
+      <span>{label}</span>
+    </button>
+  );
+}
+
+function ReaderPanel({
   item,
   isSaved,
   onClose,
@@ -38,473 +95,213 @@ export function ReaderDrawer({
   onToggleRead,
   onFeedback,
   onSaveHighlight,
-}: ReaderDrawerProps) {
-  const [imgBroken, setImgBroken] = useState(false);
-  const [article, setArticle] = useState<CleanArticle | null>(null);
-  const [loadingArticle, setLoadingArticle] = useState(false);
-  const [articleError, setArticleError] = useState<string | null>(null);
-  const [fontSize, setFontSize] = useState<number>(16);
-  const [readProgress, setReadProgress] = useState(0);
-  const [selectedQuote, setSelectedQuote] = useState('');
-  const [savingHighlight, setSavingHighlight] = useState(false);
-  const [highlightSaved, setHighlightSaved] = useState(false);
+  onPrev,
+  onNext,
+  positionLabel,
+}: ReaderDrawerProps & { item: RadarItem }) {
+  const [prefs, updatePrefs] = useReadingPrefs();
+  const [confirmingRemoval, setConfirmingRemoval] = useState(false);
+  const [notes, reloadNotes] = useSavedNotes(item.url, isSaved);
+  const savedQuotes = useMemo(() => parseNotes(notes).quotes, [notes]);
 
-  const asideRef = useRef<HTMLElement>(null);
-  const proseRef = useRef<HTMLDivElement>(null);
-  const clearSelectionTimerRef = useRef<number | null>(null);
+  const dialogRef = useRef<HTMLElement>(null);
+  const scrollerRef = useRef<HTMLDivElement>(null);
+  const progressRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
 
-  const cancelClearSelection = useCallback(() => {
-    if (clearSelectionTimerRef.current !== null) {
-      window.clearTimeout(clearSelectionTimerRef.current);
-      clearSelectionTimerRef.current = null;
-    }
-  }, []);
+  useDialog(dialogRef);
 
-  const scheduleClearSelection = useCallback(() => {
-    cancelClearSelection();
-    clearSelectionTimerRef.current = window.setTimeout(() => {
-      setSelectedQuote('');
-      clearSelectionTimerRef.current = null;
-    }, 180);
-  }, [cancelClearSelection]);
-
-  const checkSelection = useCallback(() => {
-    const proseEl = proseRef.current;
-    if (!proseEl) {
-      scheduleClearSelection();
-      return;
-    }
-    const sel = window.getSelection();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
-      scheduleClearSelection();
-      return;
-    }
-    const anchorIn = sel.anchorNode ? proseEl.contains(sel.anchorNode) : false;
-    const focusIn = sel.focusNode ? proseEl.contains(sel.focusNode) : false;
-    if (!anchorIn && !focusIn) {
-      scheduleClearSelection();
-      return;
-    }
-    const text = sel.toString().replace(/\s+/g, ' ').trim();
-    if (text.length >= 15 && text.length <= 320) {
-      cancelClearSelection();
-      setSelectedQuote(text);
-      setHighlightSaved(false);
-    } else {
-      scheduleClearSelection();
-    }
-  }, [cancelClearSelection, scheduleClearSelection]);
+  useLayoutEffect(() => {
+    if (scrollerRef.current) scrollerRef.current.scrollTop = 0;
+    if (progressRef.current) progressRef.current.style.transform = 'scaleX(0)';
+    setConfirmingRemoval(false);
+    titleRef.current?.focus({ preventScroll: true });
+  }, [item.id]);
 
   useEffect(() => {
-    cancelClearSelection();
-    setImgBroken(false);
-    setArticle(null);
-    setLoadingArticle(false);
-    setArticleError(null);
-    setReadProgress(0);
-    setSelectedQuote('');
-    setSavingHighlight(false);
-    setHighlightSaved(false);
-    if (asideRef.current) asideRef.current.scrollTop = 0;
-  }, [item?.id, cancelClearSelection]);
-
-  useEffect(() => () => cancelClearSelection(), [cancelClearSelection]);
-
-  useEffect(() => {
-    if (!item || !article || article.blocked) return;
-    const handleSelectionChange = () => {
-      checkSelection();
+    const handleArrows = (e: KeyboardEvent) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      if (e.defaultPrevented || e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      if (!isTopDialog(dialogRef.current)) return;
+      const target = e.target instanceof Element ? e.target : null;
+      if (target?.closest('input, textarea, select, [contenteditable], [data-own-arrows]')) return;
+      if (window.getSelection()?.isCollapsed === false) return;
+      const go = e.key === 'ArrowLeft' ? onPrev : onNext;
+      if (!go) return;
+      e.preventDefault();
+      go();
     };
-    document.addEventListener('selectionchange', handleSelectionChange);
-    return () => {
-      document.removeEventListener('selectionchange', handleSelectionChange);
-    };
-  }, [item, article, checkSelection]);
-
-  if (!item) return null;
-
-  const meta = SECTION_META[item.section] ?? SECTION_META.actualidad;
-  const headline = item.titleEs || item.title;
-  const feedbackKw = item.tags[0] || item.title.split(/\s+/).find((w) => w.length >= 5) || meta.shortLabel;
-  const isVideo = item.mediaType === 'video' && Boolean(item.videoId);
+    window.addEventListener('keydown', handleArrows);
+    return () => window.removeEventListener('keydown', handleArrows);
+  }, [onPrev, onNext]);
 
   const handleScroll = () => {
-    const el = asideRef.current;
-    if (!el) return;
-    const scrollable = el.scrollHeight - el.clientHeight;
-    if (scrollable <= 0) {
-      setReadProgress(0);
-      return;
-    }
-    const pct = Math.min(100, Math.max(0, (el.scrollTop / scrollable) * 100));
-    setReadProgress(pct);
+    const el = scrollerRef.current;
+    if (!el || !progressRef.current) return;
+    const total = el.scrollHeight - el.clientHeight;
+    const ratio = total > 0 ? Math.min(1, Math.max(0, el.scrollTop / total)) : 0;
+    progressRef.current.style.transform = `scaleX(${ratio})`;
   };
 
-  const handleLoadCleanArticle = async () => {
-    setLoadingArticle(true);
-    setArticleError(null);
-    try {
-      const res = await api.getCleanArticle(item.id);
-      setArticle(res.article);
-    } catch (err) {
-      setArticleError(err instanceof Error ? err.message : 'No se pudo cargar el artículo completo.');
-    } finally {
-      setLoadingArticle(false);
-    }
+  const handleToggleSave = () => {
+    if (isSaved && notes.trim()) setConfirmingRemoval(true);
+    else onToggleSave(item);
   };
 
-  const handleSaveSelectedQuote = async () => {
-    const quote = selectedQuote.trim();
-    if (!quote || savingHighlight) return;
-    cancelClearSelection();
-    setSavingHighlight(true);
-    try {
-      await onSaveHighlight(item, quote);
-      window.getSelection()?.removeAllRanges();
-      cancelClearSelection();
-      setSelectedQuote('');
-      setHighlightSaved(true);
-      window.setTimeout(() => setHighlightSaved(false), 2600);
-    } catch {
-      // Toast is displayed by parent
-    } finally {
-      setSavingHighlight(false);
-    }
+  const handleSaveQuote = async (quote: string) => {
+    await onSaveHighlight(item, quote);
+    updatePrefs({ knowsQuotes: true });
+    void reloadNotes();
   };
+
+  const isVideo = item.mediaType === 'video' && Boolean(item.videoId);
+  const hasNavigation = Boolean(onPrev || onNext);
+  const saveAction = (
+    <Action
+      icon={isSaved ? <BookmarkCheck className="h-5 w-5 sm:h-4 sm:w-4" /> : <Bookmark className="h-5 w-5 sm:h-4 sm:w-4" />}
+      label={isSaved ? 'Guardada' : 'Guardar'}
+      pressed={isSaved}
+      onClick={handleToggleSave}
+    />
+  );
+  const readAction = (
+    <Action
+      icon={item.isRead ? <CheckCheck className="h-5 w-5 sm:h-4 sm:w-4" /> : <Check className="h-5 w-5 sm:h-4 sm:w-4" />}
+      label={item.isRead ? 'Leída' : 'Marcar leída'}
+      pressed={item.isRead}
+      onClick={() => onToggleRead(item)}
+    />
+  );
+  const originalAction = (
+    <Action
+      icon={<ExternalLink className="h-5 w-5 sm:h-4 sm:w-4" />}
+      label={isVideo ? 'Ver en YouTube' : 'Ver original'}
+      href={item.url}
+    />
+  );
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/45 backdrop-blur-[2px]"
-      onClick={onClose}
-    >
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/45" onClick={onClose}>
       <aside
-        ref={asideRef}
-        onScroll={handleScroll}
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Vista rápida de la noticia"
+        aria-labelledby="reader-title"
         onClick={(e) => e.stopPropagation()}
-        className="animate-drawer-in flex h-full w-full max-w-2xl flex-col overflow-y-auto border-l border-[var(--line)] bg-[var(--paper-elevated)] shadow-2xl"
+        className="animate-drawer-in flex h-full w-full max-w-[56rem] flex-col bg-[var(--paper-elevated)] shadow-2xl"
       >
-        {/* Top sticky bar with reading progress bar */}
-        <div className="sticky top-0 z-20 border-b border-[var(--line)] bg-[var(--paper-elevated)]/95 backdrop-blur-sm">
-          <div className="h-[3px] w-full bg-[var(--paper-muted)]/60" aria-hidden="true">
-            <div
-              style={{ width: `${readProgress}%` }}
-              className="h-full bg-[var(--accent)] transition-[width] duration-100 ease-out"
-            />
-          </div>
-          <div className="flex items-center justify-between px-5 py-3 sm:px-6">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${meta.badgeClass}`}>
-                {meta.shortLabel}
-              </span>
-              {isVideo && (
-                <span className="inline-flex items-center gap-1 rounded-full bg-[#b91c1c]/12 px-2 py-0.5 text-[11px] font-semibold text-[#b91c1c] dark:text-[#fca5a5]">
-                  <Play className="h-2.5 w-2.5 fill-current" />
-                  <span>YouTube</span>
-                </span>
-              )}
-              <span className="text-xs text-[var(--ink-soft)]">
-                {article && !article.blocked ? `${article.readingMinutes} min` : `${item.readingMinutes} min`} ·{' '}
-                {formatRelativeTime(item.publishedAt)}
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label="Cerrar lector"
-              className="rounded-xl p-1.5 text-[var(--ink-soft)] hover:bg-[var(--paper-muted)] hover:text-[var(--ink)]"
-            >
-              <X className="h-5 w-5" />
-            </button>
-          </div>
-        </div>
-
-        <div className="flex-1 space-y-5 p-5 sm:p-8">
-          {isVideo ? (
-            <div className="aspect-video w-full overflow-hidden rounded-2xl border border-[var(--line)] bg-black">
-              <iframe
-                src={`https://www.youtube-nocookie.com/embed/${item.videoId}?rel=0`}
-                title={headline}
-                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                allowFullScreen
-                className="h-full w-full"
-              />
-            </div>
-          ) : (
-            item.imageUrl &&
-            !imgBroken && (
-              <img
-                src={item.imageUrl}
-                alt={headline}
-                onError={() => setImgBroken(true)}
-                className="aspect-[16/9] w-full rounded-2xl object-cover"
-              />
-            )
-          )}
-
-          <div className="space-y-2">
-            <h2 className="font-editorial text-3xl leading-tight text-[var(--ink)] sm:text-4xl">
-              {headline}
-            </h2>
-            <p className="text-xs text-[var(--ink-soft)]">
-              {isVideo ? 'Canal: ' : 'Publicada por '}
-              <strong className="font-semibold text-[var(--ink)]">
-                {item.sources.map((s) => s.label).join(', ')}
-              </strong>
-              {article?.byline ? ` · Por ${article.byline}` : ''}
-            </p>
-          </div>
-
-          {item.sources.length > 1 && (
-            <section className="space-y-2.5 rounded-2xl border border-[var(--line)] bg-[var(--paper)] p-4">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-[var(--ink)]">
-                <Layers className="h-3.5 w-3.5 text-[var(--accent)]" />
-                <span>Cobertura en {item.sources.length} medios — compara versiones</span>
-              </div>
-              <ul className="space-y-2">
-                {item.sources.map((source, idx) => (
-                  <li key={`${source.feedId}-${source.url}-${idx}`}>
-                    <a
-                      href={source.url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="group flex items-start justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2 text-xs transition hover:border-[var(--accent)]/60"
-                    >
-                      <div className="min-w-0 space-y-0.5">
-                        <p className="font-semibold text-[var(--ink)] group-hover:text-[var(--accent)]">
-                          {source.label}
-                        </p>
-                        {source.articleTitle && (
-                          <p className="line-clamp-2 text-[11px] leading-snug text-[var(--ink-soft)]">
-                            {source.articleTitle}
-                          </p>
-                        )}
-                      </div>
-                      <ExternalLink className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ink-soft)] opacity-60 group-hover:text-[var(--accent)]" />
-                    </a>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-
-          <div className="rounded-2xl border-l-4 border-[var(--accent)] bg-[var(--paper)] p-4">
-            <p className="text-[11px] font-bold tracking-wide text-[var(--accent)] uppercase">
-              En palabras simples
-            </p>
-            <p className="mt-1.5 text-sm leading-relaxed text-[var(--ink)]">
-              {item.summarySimpleEs || item.rawSnippet || 'Abre la nota completa o usa el lector limpio abajo.'}
-            </p>
-          </div>
-
-          {item.whyItMattersEs && (
-            <div className="space-y-1.5">
-              <h3 className="text-xs font-bold tracking-wide text-[var(--ink)] uppercase">
-                Por qué importa
-              </h3>
-              <p className="text-sm leading-relaxed text-[var(--ink-soft)]">{item.whyItMattersEs}</p>
-            </div>
-          )}
-
-          {item.keyTakeawayEs && (
-            <div className="rounded-2xl bg-[var(--ok-soft)]/70 p-4 text-sm text-[var(--ink)]">
-              <p className="mb-1 inline-flex items-center gap-1.5 text-xs font-bold text-[var(--ok)]">
-                <Lightbulb className="h-3.5 w-3.5" />
-                <span>Dato clave para recordar</span>
-              </p>
-              <p className="leading-relaxed">{item.keyTakeawayEs}</p>
-            </div>
-          )}
-
-          {/* Clean Reader Mode (articles only) */}
-          {!isVideo && (
-            <section className="space-y-4 border-t border-[var(--line)] pt-5">
-              {!article && !loadingArticle && (
+        <div className="relative shrink-0 border-b border-[var(--line)] pt-[env(safe-area-inset-top)]">
+          <div className="flex h-14 items-center px-2 sm:px-4">
+            {hasNavigation && (
+              <div className="hidden items-center sm:flex">
                 <button
                   type="button"
-                  onClick={() => void handleLoadCleanArticle()}
-                  className="inline-flex w-full items-center justify-center gap-2 rounded-2xl border border-[var(--accent)]/40 bg-[var(--accent-soft)]/60 px-4 py-3 text-sm font-semibold text-[var(--accent)] transition hover:bg-[var(--accent-soft)]"
+                  onClick={onPrev}
+                  disabled={!onPrev}
+                  aria-label="Noticia anterior"
+                  title="Noticia anterior (flecha izquierda)"
+                  className="reader-action"
                 >
-                  <FileText className="h-4 w-4" />
-                  <span>Leer artículo completo aquí (sin anuncios ni popups)</span>
+                  <ArrowLeft className="h-5 w-5" />
                 </button>
-              )}
-
-              {loadingArticle && (
-                <div className="flex items-center justify-center gap-2 rounded-2xl border border-[var(--line)] bg-[var(--paper)] py-8 text-sm text-[var(--ink-soft)]">
-                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent)]" />
-                  <span>Extrayendo versión limpia del artículo...</span>
-                </div>
-              )}
-
-              {articleError && (
-                <div className="flex items-start gap-2 rounded-2xl bg-[var(--accent-soft)] p-4 text-xs text-[var(--accent)]">
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <span>{articleError}</span>
-                </div>
-              )}
-
-              {article && article.blocked && (
-                <div className="flex items-start gap-2.5 rounded-2xl border border-[var(--line)] bg-[var(--warn-soft)] p-4 text-xs leading-relaxed text-[var(--warn)]">
-                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                  <div className="space-y-1">
-                    <p className="font-semibold">Vista limpia no disponible para esta nota</p>
-                    <p>{article.blockedReason}</p>
-                  </div>
-                </div>
-              )}
-
-              {article && !article.blocked && (
-                <div className="space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-[var(--paper)] px-3.5 py-2">
-                    <span className="text-xs font-medium text-[var(--ink-soft)]">
-                      Modo lectura limpio · {article.wordCount} palabras ({article.readingMinutes} min)
-                    </span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setFontSize((s) => Math.max(13, s - 2))}
-                        aria-label="Reducir tamaño de letra"
-                        className="rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 py-1 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
-                      >
-                        A-
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setFontSize((s) => Math.min(22, s + 2))}
-                        aria-label="Aumentar tamaño de letra"
-                        className="rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 py-1 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)]"
-                      >
-                        A+
-                      </button>
-                    </div>
-                  </div>
-                  <p className="inline-flex items-center gap-1.5 text-[11px] italic text-[var(--ink-soft)]">
-                    <Highlighter className="h-3.5 w-3.5 text-[var(--accent)]" />
-                    <span>Tip: selecciona cualquier frase para guardarla en tus notas.</span>
-                  </p>
-                  <div
-                    ref={proseRef}
-                    onMouseUp={checkSelection}
-                    style={{ fontSize: `${fontSize}px` }}
-                    className="article-prose select-text"
-                    dangerouslySetInnerHTML={{ __html: article.contentHtml }}
-                  />
-                </div>
-              )}
-            </section>
-          )}
-
-          {item.tags.length > 0 && (
-            <div className="flex flex-wrap gap-2">
-              {item.tags.map((tag) => (
-                <span
-                  key={tag}
-                  className="rounded-full bg-[var(--paper-muted)] px-3 py-1 text-xs font-medium text-[var(--ink-soft)]"
+                <button
+                  type="button"
+                  onClick={onNext}
+                  disabled={!onNext}
+                  aria-label="Noticia siguiente"
+                  title="Noticia siguiente (flecha derecha)"
+                  className="reader-action"
                 >
-                  {tag}
-                </span>
-              ))}
-            </div>
-          )}
+                  <ArrowRight className="h-5 w-5" />
+                </button>
+              </div>
+            )}
+            {positionLabel && (
+              <p className="px-2 text-[13px] tabular-nums text-[var(--ink-soft)]">{positionLabel}</p>
+            )}
 
-          {/* Feedback */}
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--line)] bg-[var(--paper)] p-4">
-            <span className="text-xs text-[var(--ink-soft)]">
-              ¿Te gustó ver <strong className="text-[var(--ink)]">{feedbackKw}</strong>?
-            </span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => onFeedback(feedbackKw, 'boost')}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--ok-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--ok)] hover:opacity-85"
-              >
-                <ThumbsUp className="h-3.5 w-3.5" />
-                <span>Más de esto</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onFeedback(feedbackKw, 'mute')}
-                className="inline-flex items-center gap-1 rounded-lg bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-semibold text-[var(--accent)] hover:opacity-85"
-              >
-                <ThumbsDown className="h-3.5 w-3.5" />
-                <span>Menos</span>
+            <div className="ml-auto flex items-center">
+              <div className="hidden items-center sm:flex">
+                {originalAction}
+                {readAction}
+                {saveAction}
+              </div>
+              <ReaderPreferences prefs={prefs} onChange={updatePrefs} />
+              <button type="button" onClick={onClose} aria-label="Cerrar lector" className="reader-action">
+                <X className="h-5 w-5" />
               </button>
             </div>
           </div>
+          <div
+            ref={progressRef}
+            aria-hidden="true"
+            style={{ transform: 'scaleX(0)' }}
+            className="absolute inset-x-0 -bottom-px h-0.5 origin-left bg-[var(--accent)]"
+          />
         </div>
 
-        {/* Sticky action bar + contextual highlight pill */}
-        <div className="sticky bottom-0 z-20 border-t border-[var(--line)] bg-[var(--paper-elevated)]">
-          {(selectedQuote || highlightSaved) && (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--paper)] px-5 py-2.5 sm:px-6">
-              {selectedQuote ? (
-                <>
-                  <p className="min-w-0 flex-1 truncate text-xs italic text-[var(--ink-soft)]">
-                    “{selectedQuote}”
-                  </p>
-                  <button
-                    type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      cancelClearSelection();
-                    }}
-                    onTouchStart={cancelClearSelection}
-                    onClick={() => void handleSaveSelectedQuote()}
-                    disabled={savingHighlight}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[var(--accent)] px-3.5 py-1.5 text-xs font-semibold text-[var(--accent-ink)] shadow-sm transition hover:opacity-90 disabled:opacity-60"
-                  >
-                    {savingHighlight ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Highlighter className="h-3.5 w-3.5" />
-                    )}
-                    <span>{savingHighlight ? 'Guardando...' : 'Guardar frase en Mis notas'}</span>
-                  </button>
-                </>
-              ) : (
-                <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ok)]">
-                  <Check className="h-3.5 w-3.5" />
-                  <span>Frase guardada en tus notas.</span>
-                </p>
-              )}
+        {confirmingRemoval && (
+          <div role="alert" className="shrink-0 border-b border-[var(--line)] bg-[var(--warn-soft)] px-5 py-3">
+            <div className="mx-auto flex max-w-[41rem] flex-wrap items-center gap-x-2 gap-y-1 text-sm text-[var(--ink)]">
+              <p className="min-w-52 flex-1">
+                Esta noticia tiene notas o frases tuyas. Si la quitas de guardadas, se borran.
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmingRemoval(false);
+                  onToggleSave(item);
+                }}
+                className="min-h-11 rounded-lg px-3 font-semibold text-[var(--accent)] hover:underline"
+              >
+                Quitar y borrar
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmingRemoval(false)}
+                className="min-h-11 rounded-lg px-3 font-semibold hover:underline"
+              >
+                Dejarla
+              </button>
             </div>
-          )}
-
-          <div className="flex flex-wrap items-center gap-2 px-5 py-3.5 sm:px-6">
-            <a
-              href={item.url}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-xs font-semibold text-[var(--accent-ink)] transition hover:opacity-90"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              <span>{isVideo ? 'Abrir en YouTube' : 'Abrir en el medio original'}</span>
-            </a>
-            <button
-              type="button"
-              onClick={() => onToggleSave(item)}
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-2.5 text-xs font-semibold transition ${
-                isSaved
-                  ? 'border-[var(--ok)] bg-[var(--ok-soft)] text-[var(--ok)]'
-                  : 'border-[var(--line)] bg-[var(--paper)] text-[var(--ink)]'
-              }`}
-            >
-              {isSaved ? <BookmarkCheck className="h-3.5 w-3.5" /> : <Bookmark className="h-3.5 w-3.5" />}
-              <span>{isSaved ? 'Guardada' : 'Guardar'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onToggleRead(item)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2.5 text-xs font-semibold text-[var(--ink)]"
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              <span>{item.isRead ? 'No leída' : 'Leída'}</span>
-            </button>
           </div>
+        )}
+
+        <div className="relative min-h-0 flex-1">
+          <div
+            ref={scrollerRef}
+            onScroll={handleScroll}
+            tabIndex={-1}
+            className="h-full overflow-x-hidden overflow-y-auto overscroll-contain outline-none"
+          >
+            <ReaderArticle
+              key={item.id}
+              item={item}
+              prefs={prefs}
+              savedQuotes={savedQuotes}
+              titleRef={titleRef}
+              onFeedback={onFeedback}
+              onNext={onNext}
+              isLast={Boolean(onPrev) && !onNext}
+            />
+          </div>
+          <ReaderQuoteBar key={item.id} container={scrollerRef} onSave={handleSaveQuote} />
         </div>
+
+        <nav
+          aria-label="Acciones de la noticia"
+          className="flex shrink-0 items-stretch border-t border-[var(--line)] px-1 pb-[env(safe-area-inset-bottom)] sm:hidden"
+        >
+          {hasNavigation && (
+            <Action icon={<ArrowLeft className="h-5 w-5" />} label="Anterior" onClick={onPrev} disabled={!onPrev} />
+          )}
+          {originalAction}
+          {saveAction}
+          {readAction}
+          {hasNavigation && (
+            <Action icon={<ArrowRight className="h-5 w-5" />} label="Siguiente" onClick={onNext} disabled={!onNext} />
+          )}
+        </nav>
       </aside>
     </div>
   );

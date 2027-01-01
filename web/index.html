@@ -9,7 +9,15 @@
     <meta name="apple-mobile-web-app-title" content="Radar Editorial" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-    <link rel="apple-touch-icon" href="/icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <script>
+      // Antes de pintar: evita el destello claro al abrir en modo oscuro.
+      try {
+        var tema = localStorage.getItem('radar-editorial-theme');
+        var oscuro = tema ? tema === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+        document.documentElement.classList.toggle('dark', oscuro);
+      } catch (e) {}
+    </script>
     <title>Radar Editorial — Tu diario personal sin ruido</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />

@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Check, Copy, Sparkles, X } from 'lucide-react';
+import { Check, Copy } from 'lucide-react';
 import { api } from '../api';
+import { copyText } from '../lib/clipboard';
+import { Modal } from './Modal';
 
 interface CurateModalProps {
   open: boolean;
@@ -8,78 +10,62 @@ interface CurateModalProps {
 }
 
 export function CurateModal({ open, onClose }: CurateModalProps) {
-  const [info, setInfo] = useState<{ prompt: string; steps: string[]; skillPath: string } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [info, setInfo] = useState<{ prompt: string; steps: string[] } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
 
   useEffect(() => {
     if (!open) return;
+    setFailed(false);
+    setCopyState('idle');
     api
       .getAntigravityPrompt()
-      .then((res) => setInfo(res))
-      .catch(() => setInfo(null));
+      .then(setInfo)
+      .catch(() => setFailed(true));
   }, [open]);
 
   if (!open) return null;
 
   const handleCopy = async () => {
     if (!info) return;
-    await navigator.clipboard.writeText(info.prompt);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    setCopyState((await copyText(info.prompt)) ? 'copied' : 'failed');
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-xl rounded-3xl border border-[var(--line)] bg-[var(--paper-elevated)] p-6 shadow-xl sm:p-8">
-        <div className="flex items-start justify-between gap-4">
-          <div className="space-y-1">
-            <div className="inline-flex items-center gap-1.5 rounded-full bg-[var(--ok-soft)] px-3 py-1 text-xs font-semibold text-[var(--ok)]">
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>Sin API keys ni Ollama</span>
-            </div>
-            <h2 className="font-editorial text-3xl text-[var(--ink)]">Curar hoy con Antigravity</h2>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Cerrar ventana"
-            className="rounded-xl p-1.5 text-[var(--ink-soft)] hover:bg-[var(--paper-muted)] hover:text-[var(--ink)]"
-          >
-            <X className="h-5 w-5" />
-          </button>
-        </div>
-
-        <ol className="mt-4 space-y-2.5 text-sm leading-relaxed text-[var(--ink-soft)]">
-          {(info?.steps ?? []).map((step, i) => (
-            <li key={i} className="flex gap-2.5">
-              <span className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-[var(--accent-soft)] text-[11px] font-bold text-[var(--accent)]">
-                {i + 1}
-              </span>
-              <span>{step}</span>
-            </li>
-          ))}
-        </ol>
-
-        {info && (
-          <div className="mt-5 space-y-2">
-            <p className="text-xs font-semibold text-[var(--ink)]">Mensaje listo para pegar en Antigravity:</p>
-            <div className="rounded-2xl border border-[var(--line)] bg-[var(--paper)] p-4 text-sm text-[var(--ink)]">
+    <Modal title="Curar con Antigravity" onClose={onClose}>
+      {failed ? (
+        <p className="mt-4 text-sm leading-relaxed text-[var(--ink-soft)]">
+          No se pudo preparar el mensaje. Revisa que Radar Editorial siga abierto en tu computador.
+        </p>
+      ) : (
+        info && (
+          <>
+            <ol className="mt-4 list-decimal space-y-2 pl-5 text-sm leading-relaxed text-[var(--ink-soft)]">
+              {info.steps.map((step) => (
+                <li key={step}>{step}</li>
+              ))}
+            </ol>
+            <p className="mt-5 rounded-xl bg-[var(--paper)] p-4 text-sm leading-relaxed break-words select-all">
               {info.prompt}
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
-              <span className="truncate text-[11px] text-[var(--ink-soft)]">Skill incluido en el proyecto</span>
+            </p>
+            <div className="mt-4 flex flex-wrap items-center gap-3">
               <button
                 type="button"
-                onClick={handleCopy}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--accent)] px-4 py-2 text-xs font-semibold text-[var(--accent-ink)] transition hover:opacity-90"
+                onClick={() => void handleCopy()}
+                className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-[var(--accent)] px-5 text-sm font-semibold text-[var(--accent-ink)] transition hover:opacity-90"
               >
-                {copied ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                <span>{copied ? 'Copiado' : 'Copiar mensaje'}</span>
+                {copyState === 'copied' ? <Check className="h-4 w-4" /> : <Copy className="h-4 w-4" />}
+                <span>{copyState === 'copied' ? 'Copiado' : 'Copiar mensaje'}</span>
               </button>
+              {copyState === 'failed' && (
+                <span role="status" className="text-sm text-[var(--ink-soft)]">
+                  No se pudo copiar. Selecciona el texto y cópialo a mano.
+                </span>
+              )}
             </div>
-          </div>
-        )}
-      </div>
-    </div>
+          </>
+        )
+      )}
+    </Modal>
   );
 }

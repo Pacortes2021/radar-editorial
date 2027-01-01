@@ -22,6 +22,8 @@ export interface ExchangeStatus {
   state: ExchangeState;
   label: string;
   localHours: string;
+  /** Próxima fecha con operaciones (YYYY-MM-DD, hora local de la bolsa); hoy mismo si aún no abre. */
+  opensOn?: string;
 }
 
 export interface MarketQuote {
@@ -35,6 +37,10 @@ export interface MarketQuote {
   currency: string;
   sparkline: number[];
   marketTime: string | null;
+  /** Jornada a la que pertenece el precio (YYYY-MM-DD, hora local del mercado). */
+  sessionDate?: string | null;
+  /** Yahoo no respondió: este es el último precio bueno, obtenido a esta hora. */
+  keptFrom?: string;
   /** El último precio de Yahoo tiene más de una semana: no mostrarlo como si fuera de hoy. */
   stale?: boolean;
   ok: boolean;
@@ -43,6 +49,28 @@ export interface MarketQuote {
   fiftyTwoWeekHigh?: number | null;
   fiftyTwoWeekLow?: number | null;
   volume?: number | null;
+}
+
+export type MarketHistoryRange = '1w' | '1m' | '6m' | '1y';
+
+export interface MarketHistoryPoint {
+  /** Fecha (YYYY-MM-DD) en las series diarias; fecha y hora ISO en la de una semana. */
+  at: string;
+  price: number;
+}
+
+export interface MarketHistory {
+  symbol: string;
+  range: MarketHistoryRange;
+  intraday: boolean;
+  from: string;
+  to: string;
+  points: MarketHistoryPoint[];
+  change: number | null;
+  changePercent: number | null;
+  /** Explica al usuario qué falta cuando Yahoo no cubre todo el período. */
+  note: string | null;
+  fetchedAt: string;
 }
 
 export interface TickerHeadline {

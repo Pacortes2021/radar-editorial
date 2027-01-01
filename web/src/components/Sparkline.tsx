@@ -1,43 +1,32 @@
 interface SparklineProps {
   values: number[];
-  positive: boolean;
   width?: number;
   height?: number;
 }
 
-export function Sparkline({ values, positive, width = 56, height = 22 }: SparklineProps) {
+/** Tendencia de los últimos cierres. Va en tinta neutra: el alza o baja del día la dice el número de al lado. */
+export function Sparkline({ values, width = 56, height = 22 }: SparklineProps) {
   if (values.length < 2) return null;
   const min = Math.min(...values);
-  const max = Math.max(...values);
-  const range = max - min || 1;
-  const pad = 2;
-
-  const points = values
-    .map((v, i) => {
-      const x = pad + (i / (values.length - 1)) * (width - pad * 2);
-      const y = height - pad - ((v - min) / range) * (height - pad * 2);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(' ');
-
-  const stroke = positive ? '#266041' : '#b42318';
+  const range = Math.max(...values) - min || 1;
+  const pad = 3;
+  const points = values.map((v, i) => [
+    pad + (i / (values.length - 1)) * (width - pad * 2),
+    height - pad - ((v - min) / range) * (height - pad * 2),
+  ]);
+  const [endX, endY] = points[points.length - 1];
 
   return (
-    <svg
-      width={width}
-      height={height}
-      viewBox={`0 0 ${width} ${height}`}
-      className="shrink-0 overflow-visible"
-      aria-hidden="true"
-    >
+    <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} className="shrink-0" aria-hidden="true">
       <polyline
         fill="none"
-        stroke={stroke}
-        strokeWidth="1.8"
+        stroke="var(--ink-soft)"
+        strokeWidth="1.5"
         strokeLinecap="round"
         strokeLinejoin="round"
-        points={points}
+        points={points.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ')}
       />
+      <circle cx={endX} cy={endY} r="2.25" fill="var(--ink)" />
     </svg>
   );
 }

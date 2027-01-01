@@ -1,12 +1,7 @@
-import { TrendingDown, TrendingUp } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import type { ExchangeStatus, MarketQuote } from '../../../shared/types';
-import {
-  formatQuoteDate,
-  formatQuotePrice,
-  getExchangeBadgeMeta,
-  getExchangeShortName,
-} from '../lib/sections';
-import { Sparkline } from './Sparkline';
+import { describeExchanges, formatDay, formatMoment, formatPrice, summarizeExchanges } from '../lib/markets';
+import { PriceChange } from './PriceChange';
 
 interface MarketStripProps {
   quotes: MarketQuote[];
@@ -21,88 +16,34 @@ export function MarketStrip({ quotes, exchanges = [], onOpenBolsa }: MarketStrip
   return (
     <section
       aria-label="Indicadores de mercado"
-      className="max-w-full space-y-2 overflow-hidden rounded-2xl border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2.5 shadow-sm sm:px-4"
+      className="flex items-stretch gap-x-5 overflow-x-auto border-y border-[var(--line)] text-[13px] [scrollbar-width:none] lg:justify-between lg:gap-x-3 [&::-webkit-scrollbar]:hidden"
     >
-      {(exchanges.length > 0 || benchmarks.length > 0) && (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {exchanges.map((ex) => {
-              const badge = getExchangeBadgeMeta(ex.state);
-              const shortName = getExchangeShortName(ex);
-              return (
-                <button
-                  key={ex.id}
-                  type="button"
-                  onClick={onOpenBolsa}
-                  title={`${ex.name}: ${ex.label} (${ex.localHours})`}
-                  aria-label={`${ex.name}: ${ex.label}. ${ex.localHours}`}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold transition hover:opacity-85 ${badge.pillClass}`}
-                >
-                  <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${badge.dotClass}`} />
-                  <span className="whitespace-nowrap">
-                    {shortName} · {ex.label}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          <button
-            type="button"
-            onClick={onOpenBolsa}
-            className="shrink-0 rounded-full bg-[#0f5257]/10 px-2.5 py-0.5 text-[10px] font-semibold text-[#0c4246] transition hover:bg-[#0f5257]/20 dark:bg-[#5ec2c6]/15 dark:text-[#8fdde0]"
-          >
-            Ver Watchlist →
-          </button>
-        </div>
-      )}
-
-      {benchmarks.length > 0 && (
-        <div className="flex gap-2 overflow-x-auto pb-0.5 lg:grid lg:grid-cols-5 lg:gap-2.5 lg:overflow-visible lg:pb-0">
-          {benchmarks.map((q) => {
-            const pct = q.changePercent ?? 0;
-            const positive = pct >= 0;
-            return (
-              <button
-                key={q.symbol}
-                type="button"
-                onClick={onOpenBolsa}
-                className="flex shrink-0 items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1.5 text-left transition hover:border-[#0f5257]/60 hover:bg-[var(--paper-elevated)] lg:min-w-0"
-              >
-                <div className="min-w-0 leading-tight">
-                  <p className="truncate text-[10px] font-semibold uppercase tracking-wide text-[var(--ink-soft)]">
-                    {q.label}
-                  </p>
-                  <div className="mt-0.5 flex items-center gap-1">
-                    <span className="text-xs font-bold tabular-nums text-[var(--ink)]">
-                      {formatQuotePrice(q.price, q.currency, q.symbol)}
-                    </span>
-                    {q.stale && (
-                      <span className="whitespace-nowrap rounded bg-[var(--warn-soft)] px-1 py-0.5 text-[9.5px] font-semibold text-[var(--warn)]">
-                        {formatQuoteDate(q.marketTime)}
-                      </span>
-                    )}
-                    {q.changePercent !== null && (
-                      <span
-                        className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9.5px] font-semibold tabular-nums ${
-                          positive
-                            ? 'bg-[var(--ok-soft)] text-[var(--ok)]'
-                            : 'bg-[#b42318]/12 text-[#b42318] dark:text-[#f87171]'
-                        }`}
-                      >
-                        {positive ? <TrendingUp className="h-2.5 w-2.5" /> : <TrendingDown className="h-2.5 w-2.5" />}
-                        {positive ? '+' : ''}
-                        {pct.toFixed(2)}%
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <Sparkline values={q.sparkline} positive={positive} width={38} height={18} />
-              </button>
-            );
-          })}
-        </div>
-      )}
+      {benchmarks.map((q) => (
+        <button
+          key={q.symbol}
+          type="button"
+          onClick={onOpenBolsa}
+          className="group flex min-h-11 shrink-0 items-center gap-1.5 whitespace-nowrap"
+        >
+          <span className="text-[var(--ink-soft)] group-hover:text-[var(--ink)]">{q.label}</span>
+          <span className="font-semibold tabular-nums text-[var(--ink)]">{formatPrice(q.price, q.currency, q.symbol)}</span>
+          {q.stale ? (
+            <span className="text-[var(--warn)]">{q.sessionDate ? `del ${formatDay(q.sessionDate)}` : 'dato antiguo'}</span>
+          ) : (
+            q.changePercent !== null && <PriceChange percent={q.changePercent} />
+          )}
+          {q.keptFrom && !q.stale && <span className="text-[var(--warn)]">obtenido {formatMoment(q.keptFrom)}</span>}
+        </button>
+      ))}
+      <button
+        type="button"
+        onClick={onOpenBolsa}
+        title={describeExchanges(exchanges)}
+        className="flex min-h-11 shrink-0 items-center gap-0.5 font-semibold whitespace-nowrap text-[var(--accent)] hover:underline"
+      >
+        <span>{exchanges.length > 0 ? summarizeExchanges(exchanges) : 'Ver la bolsa'}</span>
+        <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
     </section>
   );
 }
