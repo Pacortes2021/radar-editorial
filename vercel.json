@@ -1,0 +1,43 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "buildCommand": "npm run build:vercel",
+  "outputDirectory": "dist/web",
+  "rewrites": [
+    {
+      "source": "/api/markets/watchlist",
+      "destination": "/api/markets-validate"
+    },
+    {
+      "source": "/api/markets/ticker-news/:symbol",
+      "destination": "/api/ticker-news?symbol=:symbol"
+    },
+    {
+      "source": "/api/markets/:symbol/history",
+      "destination": "/api/markets-history?symbol=:symbol"
+    },
+    {
+      "source": "/((?!api/|assets/|published/|.*\\.[a-z0-9]+$).*)",
+      "destination": "/index.html"
+    }
+  ],
+  "headers": [
+    {
+      "source": "/assets/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=31536000, immutable"
+        }
+      ]
+    },
+    {
+      "source": "/published/(.*)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=60, stale-while-revalidate=300"
+        }
+      ]
+    }
+  ]
+}

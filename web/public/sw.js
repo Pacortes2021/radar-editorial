@@ -1,4 +1,4 @@
-const CACHE_NAME = 'radar-editorial-shell-v4';
+const CACHE_NAME = 'radar-editorial-shell-v5';
 const STATIC_FILES = [
   '/manifest.webmanifest',
   '/icon.svg',
@@ -103,6 +103,22 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+async function cacheFirst(event) {
+  const cached = await caches.match(event.request);
+  if (cached) return cached;
+  const response = await fetch(event.request);
+  if (response.ok) {
+    const copy = response.clone();
+    event.waitUntil(
+      caches
+        .open(CACHE_NAME)
+        .then((cache) => cache.put(event.request, copy))
+        .catch(() => undefined),
+    );
+  }
+  return response;
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
@@ -113,6 +129,10 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(handleNavigation(event));
   } else if (url.pathname.startsWith('/assets/')) {
     event.respondWith(handleAsset(event));
+  } else if (url.pathname.startsWith('/published/articles/')) {
+    event.respondWith(cacheFirst(event));
+  } else if (url.pathname.startsWith('/published/')) {
+    event.respondWith(networkFirst(event, offlineJson));
   } else if (url.pathname.startsWith('/api/')) {
     if (!url.search && OFFLINE_API.some((path) => path.test(url.pathname))) {
       event.respondWith(networkFirst(event, offlineJson));

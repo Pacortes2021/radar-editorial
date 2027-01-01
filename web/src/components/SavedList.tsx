@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Archive, Download, ExternalLink, Inbox, Search, Star, Trash2, X } from 'lucide-react';
 import type { SavedArticle, SavedStatus } from '../../../shared/types';
+import { IS_CLOUD_MODE } from '../api';
 import { tidySnippet } from '../lib/articleText';
 import { parseNotes, savedDate, siteName } from '../lib/savedNotes';
 import { SECTION_META } from '../lib/sections';
 import { matchesAllTerms } from '../lib/textMatch';
+import { buildSavedMarkdown, downloadTextFile } from '../staticApi';
 import { SavedNotes, storeNoteDraft } from './SavedNotes';
 
 interface SavedListProps {
@@ -90,14 +92,31 @@ export function SavedList({ saved, onUpdate, onDelete, onOpen }: SavedListProps)
     <div className="mx-auto max-w-3xl">
       <div className="flex flex-wrap items-end justify-between gap-x-4">
         <h2 className="font-editorial text-4xl text-[var(--ink)] sm:text-5xl">Tu lista de lectura</h2>
-        <a
-          href="/api/saved/export"
-          download="noticias_guardadas.md"
-          className="reader-action -mx-2.5 text-[var(--ink-soft)] hover:text-[var(--ink)]"
-        >
-          <Download className="h-4 w-4" />
-          <span>Descargar con mis notas</span>
-        </a>
+        {IS_CLOUD_MODE ? (
+          <button
+            type="button"
+            onClick={() =>
+              downloadTextFile(
+                buildSavedMarkdown(saved),
+                'noticias_guardadas.md',
+                'text/markdown; charset=utf-8',
+              )
+            }
+            className="reader-action -mx-2.5 text-[var(--ink-soft)] hover:text-[var(--ink)]"
+          >
+            <Download className="h-4 w-4" />
+            <span>Descargar con mis notas</span>
+          </button>
+        ) : (
+          <a
+            href="/api/saved/export"
+            download="noticias_guardadas.md"
+            className="reader-action -mx-2.5 text-[var(--ink-soft)] hover:text-[var(--ink)]"
+          >
+            <Download className="h-4 w-4" />
+            <span>Descargar con mis notas</span>
+          </a>
+        )}
       </div>
 
       <div className="relative mt-4">

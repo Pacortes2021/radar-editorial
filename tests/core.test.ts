@@ -22,6 +22,8 @@ import {
   toDailyCloses,
 } from '../server/markets.js';
 import { exportProfileToOpml, parseOpmlFeeds } from '../server/opml.js';
+import { exportStaticBundle } from '../server/export-static.js';
+import { parseWatchlistParam } from '../api/markets.js';
 import { ArticleUnreachableError, extractArticle, fetchCleanArticle, sanitizeArticleHtml } from '../server/reader.js';
 import { isPrivateIpAddress, isSafePublicUrl, safeFetch, type SafeFetchOptions } from '../server/safe-fetch.js';
 import { canonicalizeUrl, deduplicateAndScore } from '../server/scoring.js';
@@ -1480,5 +1482,91 @@ describe('Lector: búsqueda destacada y notas', () => {
     const saved = { id: 's', itemId: null, section: 'ciencia' as const, title: 'T', imageUrl: null, summarySimpleEs: '', notes: '', status: 'por_leer' as const, createdAt: '', updatedAt: '' };
     assert.equal(savedToItem({ ...saved, url: 'https://www.youtube.com/watch?v=abc123' }).videoId, 'abc123');
     assert.equal(savedToItem({ ...saved, url: 'https://www.df.cl/nota' }).mediaType, 'article');
+  });
+});
+
+describe('Publicación estática para Vercel', () => {
+  it('exporta ediciones limpias sin filtrar isRead ni notas/guardadas', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'radar-static-'));
+    const db = new RadarDB(':memory:');
+    try {
+      const edition = db.createCollectedEdition([
+        {
+          canonicalUrl: 'https://ejemplo.cl/portada',
+          url: 'https://ejemplo.cl/portada',
+          title: 'Portada de prueba',
+          rawSnippet: 'Resumen breve.',
+          imageUrl: null,
+          section: 'actualidad',
+          mediaType: 'article',
+          videoId: null,
+          sources: [{ feedId: 'ej', label: 'Ejemplo CL', url: 'https://ejemplo.cl/portada', section: 'actualidad' }],
+          ruleScore: 8,
+          matchedInterests: [],
+          matchedMuted: [],
+        },
+      ]);
+      db.setItemRead(edition.items[0].id, true);
+      db.addSaved({
+        itemId: edition.items[0].id,
+        section: 'actualidad',
+        title: 'Nota privada',
+        url: 'https://ejemplo.cl/portada',
+        notes: 'Mi nota secreta',
+      });
+      db.saveCachedArticle({
+        canonicalUrl: 'https://ejemplo.cl/portada',
+        title: 'Portada de prueba',
+        byline: 'Redacción',
+        siteName: 'Ejemplo CL',
+        imageUrl: null,
+        contentHtml: '<p>Contenido completo limpio.</p>',
+        wordCount: 120,
+        readingMinutes: 1,
+        blocked: false,
+        blockedReason: null,
+        fetchedAt: new Date().toISOString(),
+      });
+
+      const result = await exportStaticBundle(db, DEFAULT_PROFILE, tmpDir, {
+        maxEditions: 3,
+        maxPrebakeArticles: 10,
+        fetchMissingArticles: false,
+      });
+      assert.equal(result.editions, 1);
+      assert.equal(result.articles, 1);
+
+      const exportedEdition = JSON.parse(
+        fs.readFileSync(path.join(tmpDir, `edition-${edition.id}.json`), 'utf-8'),
+      ) as { edition: { items: RadarItem[] } };
+      assert.equal(exportedEdition.edition.items[0].isRead, false);
+
+      const allFiles = fs.readdirSync(tmpDir);
+      assert.ok(allFiles.includes('editions.json'));
+      assert.ok(allFiles.includes('profile.json'));
+      assert.ok(allFiles.includes('articles-index.json'));
+      const dumped = JSON.stringify(allFiles.filter((f) => f.endsWith('.json')).map((f) => fs.readFileSync(path.join(tmpDir, f), 'utf-8')));
+      assert.ok(!dumped.includes('Mi nota secreta'));
+    } finally {
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('parseWatchlistParam acepta símbolos válidos, descarta inválidos y usa DEFAULT_WATCHLIST si está vacío', () => {
+    assert.equal(parseWatchlistParam(null).length, DEFAULT_PROFILE.watchlist.length);
+    assert.equal(parseWatchlistParam('not-json').length, DEFAULT_PROFILE.watchlist.length);
+    const parsed = parseWatchlistParam(
+      JSON.stringify([
+        { symbol: 'amd', label: 'AMD', group: 'ny' },
+        { symbol: 'SQM-B.SN', label: 'SQM-B', group: 'santiago' },
+        { symbol: '../etc/passwd', label: 'Malo' },
+        { symbol: 'AMD', label: 'Duplicado' },
+      ]),
+    );
+    assert.deepEqual(
+      parsed.map((w) => w.symbol),
+      ['AMD', 'SQM-B.SN'],
+    );
   });
 });

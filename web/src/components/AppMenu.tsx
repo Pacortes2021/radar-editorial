@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { History, Moon, SlidersHorizontal, Smartphone, Sparkles, Sun, type LucideIcon } from 'lucide-react';
+import { IS_CLOUD_MODE } from '../api';
 import type { TabId } from './SiteHeader';
 
 interface AppMenuProps {
@@ -70,12 +71,16 @@ export function AppMenu({
       hint: 'Agrega resúmenes simples y las claves del día',
       run: onCurate,
     },
-    {
-      icon: Smartphone,
-      label: 'Abrir en tu celular',
-      hint: 'Con un código QR, en tu misma red Wi-Fi',
-      run: onOpenMobile,
-    },
+    ...(IS_CLOUD_MODE
+      ? []
+      : [
+          {
+            icon: Smartphone,
+            label: 'Abrir en tu celular',
+            hint: 'Con un código QR, en tu misma red Wi-Fi',
+            run: onOpenMobile,
+          },
+        ]),
     {
       icon: dark ? Sun : Moon,
       label: dark ? 'Usar modo claro' : 'Usar modo oscuro',

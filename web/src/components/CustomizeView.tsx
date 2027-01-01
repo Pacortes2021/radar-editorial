@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ChangeEvent } from 'react';
 import { AlertCircle, Check, ChevronDown, Download, Loader2, Play, Plus, Radio, Trash2, Upload, X } from 'lucide-react';
 import type { FeedConfig, SectionId, UserProfile } from '../../../shared/types';
+import { IS_CLOUD_MODE } from '../api';
 import { SECTION_LIST, SECTION_META } from '../lib/sections';
+import { buildProfileOpml, downloadTextFile } from '../staticApi';
 
 interface CustomizeViewProps {
   profile: UserProfile;
@@ -631,14 +633,31 @@ export function CustomizeView({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <a
-            href="/api/profile/opml"
-            download="radar-editorial-fuentes.opml"
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
-          >
-            <Download className="h-3.5 w-3.5" />
-            <span>Descargar respaldo</span>
-          </a>
+          {IS_CLOUD_MODE ? (
+            <button
+              type="button"
+              onClick={() =>
+                downloadTextFile(
+                  buildProfileOpml(draft),
+                  'radar-editorial-fuentes.opml',
+                  'text/xml; charset=utf-8',
+                )
+              }
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Descargar respaldo</span>
+            </button>
+          ) : (
+            <a
+              href="/api/profile/opml"
+              download="radar-editorial-fuentes.opml"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3.5 py-2 text-xs font-semibold text-[var(--ink)] transition hover:border-[var(--accent)] hover:text-[var(--accent)]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Descargar respaldo</span>
+            </a>
+          )}
           <input
             ref={opmlInputRef}
             type="file"

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from './api';
+import { api, IS_CLOUD_MODE } from './api';
 import { AppMenu } from './components/AppMenu';
 import { BolsaDashboard } from './components/BolsaDashboard';
 import { CurateModal } from './components/CurateModal';
@@ -285,7 +285,11 @@ export default function App() {
       const list = await api.listEditions();
       setEditions(list.editions);
       void loadMarkets(true);
-      showToast(`Listo: ${edition.items.length.toLocaleString('es-CL')} noticias y videos de ${okCount} fuentes.`);
+      showToast(
+        IS_CLOUD_MODE
+          ? 'Edición y cotizaciones actualizadas.'
+          : `Listo: ${edition.items.length.toLocaleString('es-CL')} noticias y videos de ${okCount} fuentes.`,
+      );
     } catch (err) {
       showToast(describeError(err, 'No se pudieron traer las noticias. Inténtalo de nuevo.'));
     } finally {

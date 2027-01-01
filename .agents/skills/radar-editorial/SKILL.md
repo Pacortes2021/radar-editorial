@@ -31,4 +31,13 @@ Usa este skill cuando el usuario pida actualizar, curar o generar una nueva edic
    npm run import-edition -- data/pending_curated.json
    ```
 
-5. **Confirmar al usuario** que la edición está lista en `http://127.0.0.1:4173` (y accesible en su red Wi-Fi desde el celular vía QR).
+5. **Publicar la edición en la nube (Vercel, $0/mes) — si está conectado a GitHub:**
+   ```bash
+   npm run export-static
+   git add web/public/published
+   git commit -m "Edición diaria: $(date +%Y-%m-%d)"
+   git push origin main
+   ```
+   Esto actualiza `web/public/published/` (ediciones recientes + artículos limpios pre-extraídos, sin incluir `isRead`, notas ni `data/`) y dispara el auto-deploy en Vercel.
+
+6. **Confirmar al usuario** que la edición está lista en su Mac (`http://127.0.0.1:4173`) y publicada en Vercel (si aplica el paso 5).

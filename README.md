@@ -79,7 +79,7 @@ radar-editorial/
 │   ├── text.ts                      # Comparar texto sin tildes ni mayúsculas
 │   └── types.ts                     # Tipos compartidos entre servidor y frontend
 ├── tests/
-│   └── core.test.ts                 # Pruebas unitarias (67 tests)
+│   └── core.test.ts                 # Pruebas unitarias (69 tests)
 ├── tts/                             # Base pausada para Fase 2 (scripts Python de Piper TTS)
 └── web/
     ├── public/                      # PWA (manifest, ícono SVG, service worker)
@@ -141,10 +141,23 @@ Otros comandos útiles:
 ```bash
 npm run export-pending                         # Exporta candidatos equilibrados por sección
 npm run import-edition -- data/pending_curated.json
-npm test                                       # 67 pruebas unitarias
+npm run export-static                          # Exporta ediciones + artículos limpios para Vercel
+npm test                                       # 69 pruebas unitarias
 ```
 
 El archivo `data/profile.json` y la base `data/radar.db` se crean automáticamente en el primer arranque y están ignorados en `.gitignore`.
+
+---
+
+## Desplegar gratis en Vercel ($0/mes)
+
+El repositorio soporta **modo nube estático + funciones serverless** sin romper la app local de tu Mac:
+
+- Las noticias y los artículos limpios pre-extraídos se publican en `web/public/published/` mediante `npm run export-static` (cada vez que quieras subir la edición del día, se corre ese comando y se hace `git push origin main`).
+- La **Bolsa en vivo** (cotizaciones, gráficos `1w/1m/6m/1y`, validación de tickers, noticias por acción y lector limpio bajo demanda) corre en funciones TypeScript ESM dentro de `api/`.
+- Las notas, guardadas, preferencias y noticias leídas se guardan en el navegador de cada dispositivo (`localStorage`), con **HTTPS automático** y caché offline real en iPhone (`sw.js` `v5`).
+
+Para activarlo: importa `Pacortes2021/radar-editorial` en [vercel.com/new](https://vercel.com/new) y pulsa **Deploy**. `vercel.json` ya configura `buildCommand` (`npm run build:vercel`), `outputDirectory` (`dist/web`), rutas y encabezados de caché.
 
 ---
 

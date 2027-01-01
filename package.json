@@ -8,12 +8,14 @@
     "dev": "vite",
     "dev:server": "tsx watch server/index.ts",
     "build:web": "vite build",
+    "build:vercel": "VITE_STATIC_MODE=1 npm run build:web",
     "build:server": "tsc -p tsconfig.server.json",
     "build": "npm run build:web && npm run build:server",
     "start": "node dist/server/server/index.js",
     "collect": "tsx server/cli.ts collect",
     "export-pending": "tsx server/cli.ts export-pending",
     "import-edition": "tsx server/cli.ts import-edition",
+    "export-static": "tsx server/export-static.ts",
     "test": "tsx --test tests/core.test.ts"
   },
   "dependencies": {

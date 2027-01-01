@@ -18,6 +18,9 @@ import type {
   UserProfile,
   WatchlistEntry,
 } from '../../shared/types';
+import { staticApi } from './staticApi';
+
+export const IS_CLOUD_MODE = import.meta.env.VITE_STATIC_MODE === '1';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -31,7 +34,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-export const api = {
+const localApi = {
   listEditions: () => request<{ editions: RadarEdition[] }>('/api/editions'),
   getEdition: (id: string) =>
     request<{ edition: RadarEditionDetail }>(`/api/editions/${encodeURIComponent(id)}`),
@@ -140,3 +143,5 @@ export const api = {
       '/api/antigravity-prompt',
     ),
 };
+
+export const api: typeof localApi = IS_CLOUD_MODE ? staticApi : localApi;
