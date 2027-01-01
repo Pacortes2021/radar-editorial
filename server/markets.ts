@@ -6,6 +6,7 @@ import type {
   TickerHeadline,
   WatchlistEntry,
 } from '../shared/types.js';
+import { getTradingSession } from './calendar.js';
 import { parseFeedXml } from './collectors/rss.js';
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -16,38 +17,62 @@ export function invalidateMarketCache(): void {
   cachedQuotes = null;
 }
 
-export function computeDailyChange(
-  price: number | null,
-  closes: Array<number | null | undefined>,
-  fallbackPrev: number | null,
-): { previousClose: number | null; change: number | null; changePercent: number | null } {
-  if (price === null || !Number.isFinite(price)) {
-    return { previousClose: fallbackPrev, change: null, changePercent: null };
-  }
-  const valid = closes.filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c > 0);
-  // Yahoo's range=1mo closes end with the latest session close/price; penultimate close is the true prior day.
-  let previousClose: number | null = fallbackPrev;
-  if (valid.length >= 2) {
-    previousClose = valid[valid.length - 2];
-  } else if (valid.length === 1 && fallbackPrev === null) {
-    previousClose = valid[0];
-  }
+// Más que cualquier feriado largo (Fiestas Patrias suma hasta 6 días sin operar).
+const STALE_AFTER_DAYS = 7;
+const DAY_MS = 86_400_000;
 
-  if (previousClose === null || !Number.isFinite(previousClose) || previousClose <= 0) {
-    return { previousClose: null, change: null, changePercent: null };
-  }
-  const change = price - previousClose;
-  const changePercent = (change / previousClose) * 100;
-  return {
-    previousClose: Math.round(previousClose * 10000) / 10000,
-    change: Math.round(change * 10000) / 10000,
-    changePercent: Math.round(changePercent * 100) / 100,
-  };
+export interface DatedClose {
+  date: string;
+  close: number;
 }
 
-interface YahooTradingPeriod {
-  start?: number;
-  end?: number;
+function dateKeyInZone(epochMs: number, timeZone: string): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(new Date(epochMs));
+}
+
+/** Agrupa barras de Yahoo (diarias o por hora) y deja el último precio válido de cada día. */
+export function toDailyCloses(
+  timestamps: number[],
+  closes: Array<number | null | undefined>,
+  timeZone: string,
+): DatedClose[] {
+  const byDate = new Map<string, number>();
+  timestamps.forEach((ts, i) => {
+    const close = closes[i];
+    if (typeof close === 'number' && Number.isFinite(close) && close > 0) {
+      byDate.set(dateKeyInZone(ts * 1000, timeZone), close);
+    }
+  });
+  return Array.from(byDate, ([date, close]) => ({ date, close }));
+}
+
+/**
+ * Variación contra el cierre de la sesión anterior a la del precio (se compara por fecha, no por posición).
+ * Si ese cierre no existe o es muy antiguo, devuelve null en vez de mostrar una variación de varios días como diaria.
+ */
+export function computeDailyChange(
+  price: number | null,
+  priceDate: string | null,
+  closes: DatedClose[],
+): { previousClose: number | null; change: number | null; changePercent: number | null } {
+  const unknown = { previousClose: null, change: null, changePercent: null };
+  if (price === null || !Number.isFinite(price) || !priceDate) return unknown;
+
+  const previous = closes.filter((c) => c.date < priceDate).at(-1);
+  if (!previous) return unknown;
+  if (Date.parse(priceDate) - Date.parse(previous.date) > STALE_AFTER_DAYS * DAY_MS) return unknown;
+
+  const change = price - previous.close;
+  return {
+    previousClose: Math.round(previous.close * 10000) / 10000,
+    change: Math.round(change * 10000) / 10000,
+    changePercent: Math.round((change / previous.close) * 10000) / 100,
+  };
 }
 
 interface YahooChartMeta {
@@ -56,25 +81,20 @@ interface YahooChartMeta {
   longName?: string;
   currency?: string;
   regularMarketPrice?: number;
-  previousClose?: number;
-  chartPreviousClose?: number;
+  exchangeTimezoneName?: string;
   regularMarketTime?: number;
   fiftyTwoWeekHigh?: number;
   fiftyTwoWeekLow?: number;
   regularMarketDayHigh?: number;
   regularMarketDayLow?: number;
   regularMarketVolume?: number;
-  currentTradingPeriod?: {
-    pre?: YahooTradingPeriod;
-    regular?: YahooTradingPeriod;
-    post?: YahooTradingPeriod;
-  };
 }
 
 interface YahooChartResponse {
   chart?: {
     result?: Array<{
       meta?: YahooChartMeta;
+      timestamp?: number[];
       indicators?: {
         quote?: Array<{
           close?: Array<number | null>;
@@ -92,26 +112,6 @@ function nonNegativeFinite(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
-function isWithinPeriod(period: YahooTradingPeriod | undefined, nowSec: number): boolean {
-  return (
-    typeof period?.start === 'number' &&
-    typeof period?.end === 'number' &&
-    Number.isFinite(period.start) &&
-    Number.isFinite(period.end) &&
-    nowSec >= period.start &&
-    nowSec < period.end
-  );
-}
-
-function resolveMarketState(meta: YahooChartMeta | undefined, nowSec = Math.floor(Date.now() / 1000)): ExchangeState {
-  const periods = meta?.currentTradingPeriod;
-  if (!periods) return 'closed';
-  if (isWithinPeriod(periods.regular, nowSec)) return 'open';
-  if (isWithinPeriod(periods.pre, nowSec)) return 'pre';
-  if (isWithinPeriod(periods.post, nowSec)) return 'post';
-  return 'closed';
-}
-
 const EXCHANGE_STATE_LABELS: Record<ExchangeState, string> = {
   open: 'Abierta',
   pre: 'Pre-mercado',
@@ -119,81 +119,59 @@ const EXCHANGE_STATE_LABELS: Record<ExchangeState, string> = {
   closed: 'Cerrada',
 };
 
-function getLocalClock(timeZone: string, nowMs: number): { isWeekend: boolean; minutes: number } {
-  const parts = new Intl.DateTimeFormat('en-US', {
+function getLocalMinutes(timeZone: string, nowMs: number): number {
+  const [hour, minute] = new Intl.DateTimeFormat('en-GB', {
     timeZone,
-    weekday: 'short',
     hour: '2-digit',
     minute: '2-digit',
     hourCycle: 'h23',
-  }).formatToParts(new Date(nowMs));
-
-  let weekday = '';
-  let hour = 0;
-  let minute = 0;
-  for (const part of parts) {
-    if (part.type === 'weekday') weekday = part.value;
-    else if (part.type === 'hour') hour = Number(part.value);
-    else if (part.type === 'minute') minute = Number(part.value);
-  }
-  if (hour === 24) hour = 0;
-  return {
-    isWeekend: weekday === 'Sat' || weekday === 'Sun',
-    minutes: hour * 60 + minute,
-  };
+  })
+    .format(new Date(nowMs))
+    .split(':')
+    .map(Number);
+  return hour * 60 + minute;
 }
 
-export function computeExchangeStatuses(quotes: MarketQuote[], nowMs = Date.now()): ExchangeStatus[] {
-  const nyClock = getLocalClock('America/New_York', nowMs);
-  let nyState: ExchangeState = 'closed';
-  if (!nyClock.isWeekend) {
-    if (nyClock.minutes >= 9 * 60 + 30 && nyClock.minutes < 16 * 60) {
-      nyState = 'open';
-    } else if (nyClock.minutes >= 4 * 60 && nyClock.minutes < 9 * 60 + 30) {
-      nyState = 'pre';
-    } else if (nyClock.minutes >= 16 * 60 && nyClock.minutes < 20 * 60) {
-      nyState = 'post';
+function formatMinutes(minutes: number): string {
+  return `${String(Math.floor(minutes / 60)).padStart(2, '0')}:${String(minutes % 60).padStart(2, '0')}`;
+}
+
+const EXCHANGES = [
+  // Wall Street opera además fuera de horario: desde las 04:00 y hasta 4 horas después del cierre.
+  { id: 'ny', name: 'Wall Street', timeZone: 'America/New_York', zoneLabel: 'NY', extendedHours: true },
+  { id: 'santiago', name: 'Santiago', timeZone: 'America/Santiago', zoneLabel: 'CL', extendedHours: false },
+] as const;
+
+/**
+ * El estado sale del calendario propio y no de Yahoo: su horario de Santiago marca cierre a las 17:00,
+ * cuando la bolsa deja de transar a las 16:00.
+ */
+export function computeExchangeStatuses(nowMs = Date.now()): ExchangeStatus[] {
+  return EXCHANGES.map(({ id, name, timeZone, zoneLabel, extendedHours }) => {
+    const session = getTradingSession(id, dateKeyInZone(nowMs, timeZone));
+    if (!session) {
+      return { id, name, state: 'closed', label: EXCHANGE_STATE_LABELS.closed, localHours: 'Hoy no opera' };
     }
 
-    const nyQuote =
-      quotes.find((q) => q.symbol === '^GSPC' && q.marketState && q.marketState !== 'closed') ??
-      quotes.find((q) => q.group === 'ny' && q.marketState && q.marketState !== 'closed');
-    if (nyQuote?.marketState) {
-      nyState = nyQuote.marketState;
-    }
-  }
+    const minutes = getLocalMinutes(timeZone, nowMs);
+    let state: ExchangeState = 'closed';
+    if (minutes >= session.open && minutes < session.close) state = 'open';
+    else if (extendedHours && minutes >= 4 * 60 && minutes < session.open) state = 'pre';
+    else if (extendedHours && minutes >= session.close && minutes < session.close + 4 * 60) state = 'post';
 
-  const clClock = getLocalClock('America/Santiago', nowMs);
-  let clState: ExchangeState = 'closed';
-  if (!clClock.isWeekend) {
-    if (clClock.minutes >= 9 * 60 + 30 && clClock.minutes < 16 * 60) {
-      clState = 'open';
-    }
+    const hours = `${formatMinutes(session.open)}–${formatMinutes(session.close)} ${zoneLabel}`;
+    return {
+      id,
+      name,
+      state,
+      label: EXCHANGE_STATE_LABELS[state],
+      localHours: session.isHalfDay ? `${hours} (cierre anticipado)` : hours,
+    };
+  });
+}
 
-    const clQuote =
-      quotes.find((q) => q.symbol === 'SPIPSA.SN' && q.marketState && q.marketState !== 'closed') ??
-      quotes.find((q) => (q.group === 'santiago' || q.symbol.endsWith('.SN')) && q.marketState && q.marketState !== 'closed');
-    if (clQuote?.marketState) {
-      clState = clQuote.marketState;
-    }
-  }
-
-  return [
-    {
-      id: 'ny',
-      name: 'Wall Street',
-      state: nyState,
-      label: EXCHANGE_STATE_LABELS[nyState],
-      localHours: '09:30–16:00 NY',
-    },
-    {
-      id: 'santiago',
-      name: 'Santiago',
-      state: clState,
-      label: EXCHANGE_STATE_LABELS[clState],
-      localHours: '09:30–16:00 CL',
-    },
-  ];
+export function isStaleQuote(marketTimeMs: number | null, nowMs = Date.now()): boolean {
+  return marketTimeMs !== null && nowMs - marketTimeMs > STALE_AFTER_DAYS * DAY_MS;
 }
 
 async function fetchSingleYahooQuote(entry: WatchlistEntry): Promise<{
@@ -201,7 +179,9 @@ async function fetchSingleYahooQuote(entry: WatchlistEntry): Promise<{
   shortName?: string;
 }> {
   try {
-    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(entry.symbol)}?interval=1d&range=1mo`;
+    // En Santiago, los cierres diarios de Yahoo se quedan pegados por semanas; los datos por hora sí están al día.
+    const interval = entry.symbol.endsWith('.SN') ? '1h' : '1d';
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(entry.symbol)}?interval=${interval}&range=1mo`;
     const headers = {
       'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36',
     };
@@ -226,27 +206,21 @@ async function fetchSingleYahooQuote(entry: WatchlistEntry): Promise<{
     const data = (await res.json()) as YahooChartResponse;
     const result = data.chart?.result?.[0];
     const meta = result?.meta;
-    const rawCloses = result?.indicators?.quote?.[0]?.close ?? [];
-    const sparkline = rawCloses
-      .filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c > 0)
-      .slice(-10)
-      .map((c) => Math.round(c * 1000) / 1000);
+    const timeZone = meta?.exchangeTimezoneName ?? 'America/New_York';
+    const dailyCloses = toDailyCloses(
+      result?.timestamp ?? [],
+      result?.indicators?.quote?.[0]?.close ?? [],
+      timeZone,
+    );
 
-    const price =
-      typeof meta?.regularMarketPrice === 'number' && Number.isFinite(meta.regularMarketPrice)
-        ? meta.regularMarketPrice
-        : sparkline.length > 0
-          ? sparkline[sparkline.length - 1]
-          : null;
+    const price = positiveFinite(meta?.regularMarketPrice) ?? dailyCloses.at(-1)?.close ?? null;
+    const marketTimeMs = meta?.regularMarketTime ? meta.regularMarketTime * 1000 : null;
+    const stale = isStaleQuote(marketTimeMs);
+    const priceDate =
+      marketTimeMs !== null ? dateKeyInZone(marketTimeMs, timeZone) : (dailyCloses.at(-1)?.date ?? null);
 
-    const fallbackPrev =
-      typeof meta?.previousClose === 'number' && Number.isFinite(meta.previousClose)
-        ? meta.previousClose
-        : typeof meta?.chartPreviousClose === 'number' && Number.isFinite(meta.chartPreviousClose)
-          ? meta.chartPreviousClose
-          : null;
-
-    const delta = computeDailyChange(price, rawCloses, fallbackPrev);
+    const delta = computeDailyChange(stale ? null : price, priceDate, dailyCloses);
+    const sparkline = stale ? [] : dailyCloses.slice(-10).map((c) => Math.round(c.close * 1000) / 1000);
     const currency = meta?.currency || (entry.symbol.endsWith('.SN') && entry.symbol !== 'SPIPSA.SN' ? 'CLP' : 'USD');
 
     return {
@@ -261,14 +235,14 @@ async function fetchSingleYahooQuote(entry: WatchlistEntry): Promise<{
         changePercent: delta.changePercent,
         currency,
         sparkline,
-        marketTime: meta?.regularMarketTime ? new Date(meta.regularMarketTime * 1000).toISOString() : null,
+        marketTime: marketTimeMs !== null ? new Date(marketTimeMs).toISOString() : null,
+        stale,
         ok: price !== null,
         dayHigh: positiveFinite(meta?.regularMarketDayHigh),
         dayLow: positiveFinite(meta?.regularMarketDayLow),
         fiftyTwoWeekHigh: positiveFinite(meta?.fiftyTwoWeekHigh),
         fiftyTwoWeekLow: positiveFinite(meta?.fiftyTwoWeekLow),
         volume: nonNegativeFinite(meta?.regularMarketVolume),
-        marketState: resolveMarketState(meta),
       },
     };
   } catch {
@@ -290,7 +264,6 @@ async function fetchSingleYahooQuote(entry: WatchlistEntry): Promise<{
         fiftyTwoWeekHigh: null,
         fiftyTwoWeekLow: null,
         volume: null,
-        marketState: 'closed',
       },
     };
   }
@@ -317,7 +290,7 @@ export async function fetchMarketQuotes(
   if (!forceRefresh && cachedQuotes && cachedQuotes.key === key && Date.now() - cachedQuotes.at < CACHE_TTL_MS) {
     return {
       quotes: cachedQuotes.quotes,
-      exchanges: computeExchangeStatuses(cachedQuotes.quotes),
+      exchanges: computeExchangeStatuses(),
       updatedAt: new Date(cachedQuotes.at).toISOString(),
       cached: true,
     };
@@ -327,7 +300,7 @@ export async function fetchMarketQuotes(
   const quotes = fetched.map((f) => f.quote);
   const now = Date.now();
   cachedQuotes = { at: now, key, quotes };
-  return { quotes, exchanges: computeExchangeStatuses(quotes, now), updatedAt: new Date(now).toISOString(), cached: false };
+  return { quotes, exchanges: computeExchangeStatuses(now), updatedAt: new Date(now).toISOString(), cached: false };
 }
 
 export async function lookupAndValidateTicker(

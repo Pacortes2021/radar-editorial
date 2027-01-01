@@ -35,13 +35,14 @@ export interface MarketQuote {
   currency: string;
   sparkline: number[];
   marketTime: string | null;
+  /** El último precio de Yahoo tiene más de una semana: no mostrarlo como si fuera de hoy. */
+  stale?: boolean;
   ok: boolean;
   dayHigh?: number | null;
   dayLow?: number | null;
   fiftyTwoWeekHigh?: number | null;
   fiftyTwoWeekLow?: number | null;
   volume?: number | null;
-  marketState?: ExchangeState;
 }
 
 export interface TickerHeadline {
@@ -208,6 +209,9 @@ export interface CleanArticle {
 export interface NetworkInfo {
   localUrl: string;
   mobileUrl: string;
+  /** Dirección del celular con la clave incluida (la misma del QR). */
+  accessUrl: string;
+  accessKey: string;
   ip: string;
   port: number;
   qrSvg: string;

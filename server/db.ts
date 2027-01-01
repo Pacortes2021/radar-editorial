@@ -368,7 +368,9 @@ export class RadarDB {
   }
 
   public updateItemImage(id: string, imageUrl: string): void {
-    this.db.prepare('UPDATE items SET image_url = ? WHERE id = ? AND (image_url IS NULL OR image_url = "")').run(imageUrl, id);
+    this.db
+      .prepare(`UPDATE items SET image_url = ? WHERE id = ? AND (image_url IS NULL OR image_url = '')`)
+      .run(imageUrl, id);
   }
 
   public setItemRead(id: string, isRead: boolean): RadarItem | null {

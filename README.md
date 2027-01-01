@@ -19,12 +19,13 @@ Está pensado para curar noticias en palabras simples usando un *skill* de **Ant
 
 ## Novedades principales (Wave 4)
 
-- **Bolsa y horarios en vivo:** Badges de estado (**Abierta**, **Pre-mercado**, **Post-mercado**, **Cerrada**) para **Wall Street (NY)** y **Bolsa de Santiago (CL)**, minigráficos de los últimos 10 cierres válidos (rango `1mo` en Yahoo Finance con 1 reintento ante `429`/`5xx`), tarjeta **Pulso de hoy en tu Watchlist** (conteo alza/baja + mayor alza y mayor baja) y ficha por acción con **Rango de 52 semanas**, **Rango del día** y **Volumen**.
+- **Bolsa y horarios en vivo:** Badges de estado (**Abierta**, **Pre-mercado**, **Post-mercado**, **Cerrada**) para **Wall Street (NY)** y **Bolsa de Santiago (CL)**, según un calendario propio de feriados y cierres anticipados, minigráficos de los últimos 10 cierres válidos (rango `1mo` en Yahoo Finance con 1 reintento ante `429`/`5xx`; en Santiago se usan barras por hora porque los cierres diarios llegan atrasados), aviso *"Dato del…"* cuando el último precio tiene más de una semana, tarjeta **Pulso de hoy en tu Watchlist** (conteo alza/baja + mayor alza y mayor baja) y ficha por acción con **Rango de 52 semanas**, **Rango del día** y **Volumen**.
 - **Agrupación inteligente por evento:** Además de deduplicar por URL canónica, agrupa artículos de distintos medios dentro de la misma sección y ventana de 48 horas (similitud Jaccard y coeficiente de solapamiento), guardando `articleTitle` por fuente para comparar titulares dentro del lector.
 - **Búsqueda global (`⌘K` / `/`):** Modal instantáneo que busca en **todas tus ediciones pasadas** y en tus **noticias guardadas y notas** usando SQLite (`LIKE` seguro con `ESCAPE`).
 - **Lector limpio con subrayados y progreso:** Barra de progreso de lectura fija arriba, bloque *"Cobertura en X medios"*, y selección de cualquier frase dentro del **Modo Artículo Limpio** para guardarla en un clic dentro de *"Mis notas"* (mostrada como cita destacada en la lista de guardadas).
 - **Respaldo e importación OPML:** Exporta o importa tu lista completa de fuentes y canales en formato estándar **OPML 2.0** agrupado por las 6 secciones.
 - **Seguridad SSRF endurecida:** Validación de IPs privadas IPv4/IPv6 (incluyendo `::ffff:` decimal y hex), resolución DNS previa (`dns.lookup`) y seguimiento manual de hasta 4 redirecciones en `server/reader.ts`.
+- **Acceso protegido en la red local:** tu computador entra directo; cualquier otro aparato necesita la clave incluida en el QR (se guarda en `data/access-key.txt`; para cambiarla, borra ese archivo y reinicia). La app solo responde a sus propias direcciones y rechaza cambios iniciados desde otros sitios web. Si la abres con otro nombre (por ejemplo, un dominio de Tailscale), agrégalo en `RADAR_HOSTS`, separado por comas.
 - **PWA y experiencia editorial:** Progreso *"Leídas X/Y"*, doble filete editorial en cabecera, animaciones suaves (respetando `prefers-reduced-motion`), tema oscuro persistente en `localStorage` y caché *network-first* en `sw.js` para seguir abriendo la última edición sin señal.
 
 ---
@@ -57,6 +58,8 @@ radar-editorial/
 ├── data/                            # Datos locales en runtime (ignorado en git salvo .gitkeep)
 ├── server/
 │   ├── collectors/                  # Colectores RSS, YouTube, Google News y Yahoo Watchlist
+│   ├── access.ts                    # Clave para otros aparatos y protección de la API local
+│   ├── calendar.ts                  # Feriados y cierres anticipados de NY y Santiago
 │   ├── cli.ts                       # Comandos collect, export-pending e import-edition
 │   ├── db.ts                        # SQLite (editions, items, saved, article_cache, search, highlights)
 │   ├── index.ts                     # Servidor Express (0.0.0.0:4173) y API REST
@@ -70,7 +73,7 @@ radar-editorial/
 ├── shared/
 │   └── types.ts                     # Tipos compartidos entre servidor y frontend
 ├── tests/
-│   └── core.test.ts                 # Pruebas unitarias (14 tests)
+│   └── core.test.ts                 # Pruebas unitarias (26 tests)
 ├── tts/                             # Base pausada para Fase 2 (scripts Python de Piper TTS)
 └── web/
     ├── public/                      # PWA (manifest, ícono SVG, service worker v2)
@@ -108,7 +111,7 @@ radar-editorial/
 | `POST` | `/api/saved/highlight` | Añade una frase subrayada a las notas de un artículo guardado. |
 | `PATCH` / `DELETE` | `/api/saved/:id` | Edita notas/estado o elimina una noticia guardada. |
 | `GET` | `/api/saved/export` | Exporta noticias guardadas a Markdown (`noticias_guardadas.md`). |
-| `GET` | `/api/network-info` | Devuelve URL local, IP Wi-Fi y código QR SVG para abrir en el celular. |
+| `GET` | `/api/network-info` | Devuelve URL local, IP Wi-Fi, clave de acceso y código QR SVG para abrir en el celular. |
 | `GET` | `/api/antigravity-prompt` | Genera el prompt listo para curar una nueva edición en Antigravity. |
 
 ---
@@ -131,7 +134,7 @@ Otros comandos útiles:
 ```bash
 npm run export-pending                         # Exporta candidatos equilibrados por sección
 npm run import-edition -- data/pending_curated.json
-npm test                                       # 14 pruebas unitarias
+npm test                                       # 26 pruebas unitarias
 ```
 
 El archivo `data/profile.json` y la base `data/radar.db` se crean automáticamente en el primer arranque y están ignorados en `.gitignore`.
@@ -145,7 +148,7 @@ El archivo `data/profile.json` y la base `data/radar.db` se crean automáticamen
 - **Fase 2 (pausada):** Resumen en audio / mini-podcast diario a 2 voces chilenas.
 
 **Si estás revisando este repositorio (humano u otra IA), nos sirve muchísimo tu opinión sobre:**
-1. **Resiliencia y seguridad en red local:** ¿Queda algún borde en `server/reader.ts` (por ejemplo *DNS rebinding* entre `dns.lookup` y `fetch`, o manejo de tamaño máximo de respuesta) o en `server/markets.ts` (`SPIPSA.SN` no entrega serie histórica de cierres en Yahoo Finance)?
+1. **Resiliencia y seguridad en red local:** ¿Queda algún borde en `server/reader.ts` (por ejemplo *DNS rebinding* entre `dns.lookup` y `fetch`, o manejo de tamaño máximo de respuesta) o en `server/markets.ts` (`SPIPSA.SN` está congelado en Yahoo Finance desde el 31-08-2026: ¿qué fuente gratuita del IPSA conviene usar?)?
 2. **Búsqueda en español sin acentos:** Hoy `searchAll` usa `LIKE` en SQLite nativo (`lower()` solo pliega ASCII). ¿Conviene añadir una columna normalizada sin tildes o FTS5 con tokenizer `unicode61 remove_diacritics 2`?
 3. **Bolsa y reportes de ganancias (*earnings*):** ¿Cuál sería la forma más liviana y gratuita de sumar un **calendario de próximos reportes** y un resumen **"A favor vs. Riesgos"** por acción?
 4. **Clustering por evento:** Hoy agrupamos dentro de la misma sección y 48 h con Jaccard `>= 0.45` o solapamiento `>= 0.62`. ¿Cómo evitarías falsos positivos en noticias financieras repetitivas tipo *"acciones suben por inflación"*?

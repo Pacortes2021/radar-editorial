@@ -18,6 +18,7 @@ import type {
   TickerHeadline,
 } from '../../../shared/types';
 import {
+  formatQuoteDate,
   formatQuotePrice,
   formatRelativeTime,
   formatVolume,
@@ -417,7 +418,11 @@ export function BolsaDashboard({
                   <p className="text-base font-bold tabular-nums text-[var(--ink)]">
                     {formatQuotePrice(q.price, q.currency, q.symbol)}
                   </p>
-                  {q.changePercent !== null ? (
+                  {q.stale ? (
+                    <span className="inline-flex rounded-md bg-[var(--warn-soft)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--warn)]">
+                      {formatQuoteDate(q.marketTime)}
+                    </span>
+                  ) : q.changePercent !== null ? (
                     <span
                       className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] font-semibold tabular-nums ${
                         positive
@@ -430,7 +435,7 @@ export function BolsaDashboard({
                       {pct.toFixed(2)}%
                     </span>
                   ) : (
-                    <span className="text-[10px] text-[var(--ink-soft)]">Sin variación</span>
+                    <span className="text-[10px] text-[var(--ink-soft)]">Variación no disponible</span>
                   )}
                 </div>
                 <Sparkline values={q.sparkline} positive={positive} width={60} height={26} />

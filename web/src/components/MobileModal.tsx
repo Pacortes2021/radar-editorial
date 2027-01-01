@@ -24,7 +24,7 @@ export function MobileModal({ open, onClose }: MobileModalProps) {
 
   const handleCopy = async () => {
     if (!info) return;
-    await navigator.clipboard.writeText(info.mobileUrl);
+    await navigator.clipboard.writeText(info.accessUrl);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -82,10 +82,16 @@ export function MobileModal({ open, onClose }: MobileModalProps) {
               </button>
             </div>
 
+            <p className="text-center text-xs text-[var(--ink-soft)]">
+              Clave de acceso:{' '}
+              <strong className="font-semibold tracking-widest text-[var(--ink)] select-all">{info.accessKey}</strong>
+            </p>
+
             <div className="space-y-1.5 rounded-2xl bg-[var(--paper)] p-3.5 text-xs leading-relaxed text-[var(--ink-soft)]">
               <p className="font-semibold text-[var(--ink)]">Para instalarlo como app:</p>
               <p>• <strong>iPhone (Safari):</strong> toca Compartir → <em>Agregar a inicio</em>.</p>
               <p>• <strong>Android (Chrome):</strong> menú ⋮ → <em>Agregar a pantalla principal</em>.</p>
+              <p>El QR ya incluye la clave. Si la app instalada te la pide, escríbela una sola vez.</p>
             </div>
           </div>
         ) : (

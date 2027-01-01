@@ -76,6 +76,12 @@ export function formatRelativeTime(isoDate: string | null): string {
   return `Hace ${diffDays} días`;
 }
 
+export function formatQuoteDate(isoDate: string | null): string {
+  const ms = isoDate ? Date.parse(isoDate) : Number.NaN;
+  if (!Number.isFinite(ms)) return 'Dato antiguo';
+  return `Dato del ${new Date(ms).toLocaleDateString('es-CL', { day: 'numeric', month: 'short', year: 'numeric' })}`;
+}
+
 export function formatQuotePrice(price: number | null, currency: string, symbol: string): string {
   if (price === null || !Number.isFinite(price)) return '—';
   if (symbol === 'CLP=X') {

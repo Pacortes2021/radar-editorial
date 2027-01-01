@@ -1,6 +1,7 @@
 import { TrendingDown, TrendingUp } from 'lucide-react';
 import type { ExchangeStatus, MarketQuote } from '../../../shared/types';
 import {
+  formatQuoteDate,
   formatQuotePrice,
   getExchangeBadgeMeta,
   getExchangeShortName,
@@ -34,7 +35,7 @@ export function MarketStrip({ quotes, exchanges = [], onOpenBolsa }: MarketStrip
                   type="button"
                   onClick={onOpenBolsa}
                   title={`${ex.name}: ${ex.label} (${ex.localHours})`}
-                  aria-label={`${ex.name}: ${ex.label}. Horario ${ex.localHours}`}
+                  aria-label={`${ex.name}: ${ex.label}. ${ex.localHours}`}
                   className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[10px] font-semibold transition hover:opacity-85 ${badge.pillClass}`}
                 >
                   <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${badge.dotClass}`} />
@@ -76,6 +77,11 @@ export function MarketStrip({ quotes, exchanges = [], onOpenBolsa }: MarketStrip
                     <span className="text-xs font-bold tabular-nums text-[var(--ink)]">
                       {formatQuotePrice(q.price, q.currency, q.symbol)}
                     </span>
+                    {q.stale && (
+                      <span className="whitespace-nowrap rounded bg-[var(--warn-soft)] px-1 py-0.5 text-[9.5px] font-semibold text-[var(--warn)]">
+                        {formatQuoteDate(q.marketTime)}
+                      </span>
+                    )}
                     {q.changePercent !== null && (
                       <span
                         className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[9.5px] font-semibold tabular-nums ${

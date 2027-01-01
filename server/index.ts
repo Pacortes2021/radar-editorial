@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import express from 'express';
-import cors from 'cors';
 import QRCode from 'qrcode';
+import { createAccessGuard, loadOrCreateAccessKey } from './access.js';
 import { collectAllFeeds } from './collectors/index.js';
 import { ensureRuntimeDirs, RadarDB } from './db.js';
 import {
@@ -24,6 +24,7 @@ ensureRuntimeDirs();
 const db = new RadarDB();
 const app = express();
 const PORT = Number(process.env.PORT || 4173);
+const ACCESS_KEY = loadOrCreateAccessKey();
 
 function getLanIp(): string {
   const interfaces = os.networkInterfaces();
@@ -37,7 +38,7 @@ function getLanIp(): string {
   return '127.0.0.1';
 }
 
-app.use(cors());
+app.use(createAccessGuard(ACCESS_KEY));
 app.use(express.json({ limit: '2mb' }));
 
 app.get('/api/editions', (_req, res) => {
@@ -404,12 +405,13 @@ app.get('/api/network-info', async (_req, res) => {
     const ip = getLanIp();
     const localUrl = `http://127.0.0.1:${PORT}`;
     const mobileUrl = `http://${ip}:${PORT}`;
-    const qrSvg = await QRCode.toString(mobileUrl, {
+    const accessUrl = `${mobileUrl}/?clave=${ACCESS_KEY}`;
+    const qrSvg = await QRCode.toString(accessUrl, {
       type: 'svg',
       margin: 1,
       color: { dark: '#1b1814', light: '#fffdf9' },
     });
-    res.json({ localUrl, mobileUrl, ip, port: PORT, qrSvg });
+    res.json({ localUrl, mobileUrl, accessUrl, accessKey: ACCESS_KEY, ip, port: PORT, qrSvg });
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'No se pudo generar el código QR' });
   }
