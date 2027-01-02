@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { Bookmark, Ellipsis, Loader2, Newspaper, RefreshCw, Search } from 'lucide-react';
+import { Bookmark, CalendarDays, Ellipsis, Loader2, Newspaper, RefreshCw, Search } from 'lucide-react';
 import type { SectionId } from '../../../shared/types';
 import { SECTION_META } from '../lib/sections';
 
@@ -16,10 +16,14 @@ interface SiteHeaderProps {
   savedCount: number;
   collecting: boolean;
   menuOpen: boolean;
+  calendarOpen: boolean;
+  activeDayLabel: string | null;
+  isPastEdition: boolean;
   onSelectView: (view: FrontView) => void;
   onSelectTab: (tab: TabId) => void;
   onSearch: () => void;
   onCollect: () => void;
+  onToggleCalendar: () => void;
   onToggleMenu: () => void;
 }
 
@@ -32,10 +36,14 @@ export function SiteHeader({
   savedCount,
   collecting,
   menuOpen,
+  calendarOpen,
+  activeDayLabel,
+  isPastEdition,
   onSelectView,
   onSelectTab,
   onSearch,
   onCollect,
+  onToggleCalendar,
   onToggleMenu,
 }: SiteHeaderProps) {
   const activeRef = useRef<HTMLButtonElement>(null);
@@ -69,7 +77,7 @@ export function SiteHeader({
             <Newspaper className="h-[18px] w-[18px]" aria-hidden="true" />
           </span>
           <div className="min-w-0">
-            <h1 className="font-editorial text-2xl leading-none text-[var(--ink)] sm:text-[1.75rem]">
+            <h1 className="font-editorial text-[1.35rem] leading-none text-[var(--ink)] sm:text-[1.75rem]">
               <button type="button" onClick={() => onSelectView('portada')} title="Ir a la portada">
                 Radar Editorial
               </button>
@@ -105,6 +113,24 @@ export function SiteHeader({
             <Search className="h-4 w-4" aria-hidden="true" />
             Buscar
             <kbd className="hidden font-sans text-xs text-[var(--ink-soft)] lg:inline">⌘K</kbd>
+          </button>
+          <button
+            type="button"
+            data-calendar-trigger
+            onClick={onToggleCalendar}
+            aria-expanded={calendarOpen}
+            aria-label={activeDayLabel ? `Elegir día (viendo ${activeDayLabel})` : 'Elegir día de noticias'}
+            title="Elegir día de noticias"
+            className={`inline-flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-sm font-medium transition-colors sm:h-10 sm:px-3 ${
+              calendarOpen || isPastEdition
+                ? 'border-[var(--accent)]/60 bg-[var(--warn-soft)] text-[var(--ink)]'
+                : 'border-[var(--line)] bg-[var(--paper-elevated)] text-[var(--ink)] hover:border-[var(--ink-soft)]'
+            }`}
+          >
+            <CalendarDays className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span className={isPastEdition ? 'inline text-xs sm:text-sm' : 'hidden sm:inline'}>
+              {activeDayLabel ?? 'Hoy'}
+            </span>
           </button>
           <button
             type="button"

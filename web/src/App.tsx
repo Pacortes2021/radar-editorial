@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, IS_CLOUD_MODE } from './api';
 import { AppMenu } from './components/AppMenu';
 import { BolsaDashboard } from './components/BolsaDashboard';
+import { CalendarPopover } from './components/CalendarPopover';
 import { CurateModal } from './components/CurateModal';
 import { CustomizeView } from './components/CustomizeView';
 import { EditionBar, EditionNotice, FilterToggle, needsNotice } from './components/EditionBar';
@@ -18,6 +19,7 @@ import { MobileTabBar, SiteHeader, type FrontView, type TabId } from './componen
 import { StoryList } from './components/StoryList';
 import type { StoryContext } from './components/StoryParts';
 import { savedToItem } from './lib/savedNotes';
+import { shortDayBadge } from './lib/calendar';
 import { buildFrontPage, describeEditionDay, formatDay, matchesQuery, toDateKey, withoutHidden } from './lib/front';
 import { SECTION_LIST, SECTION_META } from './lib/sections';
 import type {
@@ -98,6 +100,7 @@ export default function App() {
   const [collecting, setCollecting] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [calendarOpen, setCalendarOpen] = useState(false);
   const [curateOpen, setCurateOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [searchModalOpen, setSearchModalOpen] = useState(false);
@@ -140,12 +143,16 @@ export default function App() {
 
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        setCalendarOpen(false);
+        setMenuOpen(false);
         setSearchModalOpen((open) => !open);
         return;
       }
 
       if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey && !isEditable) {
         e.preventDefault();
+        setCalendarOpen(false);
+        setMenuOpen(false);
         setSearchModalOpen(true);
         return;
       }
@@ -153,6 +160,8 @@ export default function App() {
       if (e.key === 'Escape') {
         if (searchModalOpen) {
           setSearchModalOpen(false);
+        } else if (calendarOpen) {
+          setCalendarOpen(false);
         } else if (menuOpen) {
           setMenuOpen(false);
         } else if (reader) {
@@ -167,7 +176,7 @@ export default function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [searchModalOpen, menuOpen, reader, curateOpen, mobileOpen]);
+  }, [searchModalOpen, calendarOpen, menuOpen, reader, curateOpen, mobileOpen]);
 
   const loadMarkets = useCallback(async (force = false) => {
     if (force) setRefreshingMarkets(true);
@@ -516,6 +525,8 @@ export default function App() {
   const today = formatDay(todayKey, true);
   const todayLabel = today.charAt(0).toUpperCase() + today.slice(1);
   const editionDay = activeEdition ? describeEditionDay(activeEdition, todayKey) : null;
+  const activeDayLabel = activeEdition ? shortDayBadge(activeEdition.dateKey, todayKey) : null;
+  const isPastEdition = Boolean(activeEdition && activeEdition.dateKey !== todayKey);
   const isLatest = !activeEdition || editions.length === 0 || editions[0].id === activeEdition.id;
 
   const listTitle =
@@ -540,11 +551,25 @@ export default function App() {
         savedCount={saved.length}
         collecting={collecting}
         menuOpen={menuOpen}
+        calendarOpen={calendarOpen}
+        activeDayLabel={activeDayLabel}
+        isPastEdition={isPastEdition}
         onSelectView={selectView}
         onSelectTab={selectTab}
-        onSearch={() => setSearchModalOpen(true)}
+        onSearch={() => {
+          setCalendarOpen(false);
+          setMenuOpen(false);
+          setSearchModalOpen(true);
+        }}
         onCollect={() => void handleCollect()}
-        onToggleMenu={() => setMenuOpen((open) => !open)}
+        onToggleCalendar={() => {
+          setMenuOpen(false);
+          setCalendarOpen((open) => !open);
+        }}
+        onToggleMenu={() => {
+          setCalendarOpen(false);
+          setMenuOpen((open) => !open);
+        }}
       />
 
       <main className="mx-auto max-w-6xl px-4 pt-3 pb-28 sm:px-6 sm:pt-4 sm:pb-12">
@@ -757,6 +782,22 @@ export default function App() {
         onSelectTab={selectTab}
         onSearch={() => setSearchModalOpen(true)}
         onToggleMenu={() => setMenuOpen((open) => !open)}
+      />
+
+      <CalendarPopover
+        open={calendarOpen}
+        editions={editions}
+        activeEdition={activeEdition}
+        todayKey={todayKey}
+        onSelectEdition={(id) => {
+          setCalendarOpen(false);
+          void handleSelectEdition(id);
+        }}
+        onOpenHistory={() => {
+          setCalendarOpen(false);
+          selectTab('historial');
+        }}
+        onClose={() => setCalendarOpen(false)}
       />
 
       <AppMenu

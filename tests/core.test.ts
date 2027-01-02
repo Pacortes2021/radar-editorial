@@ -24,6 +24,7 @@ import {
 import { exportProfileToOpml, parseOpmlFeeds } from '../server/opml.js';
 import { exportStaticBundle } from '../server/export-static.js';
 import { parseWatchlistParam } from '../api/markets.js';
+import { buildMonthGrid, groupEditionsByDay, shortDayBadge } from '../web/src/lib/calendar.js';
 import { ArticleUnreachableError, extractArticle, fetchCleanArticle, sanitizeArticleHtml } from '../server/reader.js';
 import { isPrivateIpAddress, isSafePublicUrl, safeFetch, type SafeFetchOptions } from '../server/safe-fetch.js';
 import { canonicalizeUrl, deduplicateAndScore } from '../server/scoring.js';
@@ -1568,5 +1569,61 @@ describe('Publicación estática para Vercel', () => {
       parsed.map((w) => w.symbol),
       ['AMD', 'SQM-B.SN'],
     );
+  });
+});
+
+describe('Calendario de ediciones', () => {
+  it('agrupa ediciones por día priorizando la edición curada', () => {
+    const groups = groupEditionsByDay([
+      {
+        id: '2027-01-01-2',
+        dateKey: '2027-01-01',
+        title: 'Titulares',
+        mode: 'collected',
+        summaryIntro: '',
+        briefingBullets: [],
+        createdAt: '2027-01-01T20:00:00.000Z',
+        updatedAt: '2027-01-01T20:00:00.000Z',
+      },
+      {
+        id: '2027-01-01-1',
+        dateKey: '2027-01-01',
+        title: 'Curada',
+        mode: 'antigravity',
+        summaryIntro: '',
+        briefingBullets: [],
+        createdAt: '2027-01-01T10:00:00.000Z',
+        updatedAt: '2027-01-01T10:00:00.000Z',
+      },
+      {
+        id: '2026-12-31-1',
+        dateKey: '2026-12-31',
+        title: 'Ayer',
+        mode: 'antigravity',
+        summaryIntro: '',
+        briefingBullets: [],
+        createdAt: '2026-12-31T21:00:00.000Z',
+        updatedAt: '2026-12-31T21:00:00.000Z',
+      },
+    ]);
+    assert.deepEqual(groups.map((g) => g.dateKey), ['2027-01-01', '2026-12-31']);
+    assert.equal(groups[0].primary.id, '2027-01-01-1');
+    assert.equal(groups[0].editions.length, 2);
+  });
+
+  it('formatea etiquetas cortas Hoy, Ayer y fecha corta al cambiar de año', () => {
+    assert.equal(shortDayBadge('2027-01-01', '2027-01-01'), 'Hoy');
+    assert.equal(shortDayBadge('2026-12-31', '2027-01-01'), 'Ayer');
+    assert.match(shortDayBadge('2026-12-29', '2027-01-01'), /^29\s+dic$/i);
+  });
+
+  it('construye la grilla mensual empezando en lunes con enero 2027 completo', () => {
+    const cells = buildMonthGrid(2027, 0);
+    assert.equal(cells.length, 35);
+    assert.equal(cells[0].dateKey, '2026-12-28');
+    assert.equal(cells[4].dateKey, '2027-01-01');
+    assert.equal(cells[4].inMonth, true);
+    assert.equal(cells[34].dateKey, '2027-01-31');
+    assert.equal(cells.filter((c) => c.inMonth).length, 31);
   });
 });
